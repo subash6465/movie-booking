@@ -122,9 +122,10 @@ and safe manual database backups. Automatic backups are intentionally absent.
 
 The optional beta uses a separate bot and database. Guests create, view, edit
 and stop their own booking alerts in a private Telegram chat. It starts with up
-to five invited guests and two active alerts per person. Movie and city choices
-come from an operator-verified catalogue. Dates, showtimes, theatres, languages,
-formats and booking platforms are selected in Telegram. See [beta setup](docs/telegram-beta.md).
+to five invited guests and two active alerts per person. Guests choose a city,
+then select or search for a movie with a published release date. Dates,
+showtimes, theatres, languages, formats and platforms are selected in Telegram.
+See [beta setup](docs/telegram-beta.md).
 
 ## Development
 

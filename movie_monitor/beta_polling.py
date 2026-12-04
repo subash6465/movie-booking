@@ -20,6 +20,7 @@ class BetaPoller:
         self.wake = wake
         self.incoming = Queue(maxsize=1)
         self.outgoing = Queue(maxsize=1)
+        self.notifications = Queue(maxsize=16)
         self.thread = Thread(target=self._poll, name="telegram-beta")
 
     def start(self):
@@ -33,8 +34,20 @@ class BetaPoller:
         try:
             update, username = self.incoming.get_nowait()
         except Empty:
-            return
-        self.outgoing.put_nowait(self.bot.handle(update, now(), username))
+            pass
+        else:
+            self.outgoing.put_nowait(self.bot.handle(update, now(), username))
+        if self.notifications.qsize() <= 10:
+            for target, reply in self.bot.discovery_replies(now()):
+                self.notifications.put_nowait((None, target, reply))
+
+    def _notifications(self):
+        while not self.stop.is_set():
+            try:
+                notification = self.notifications.get_nowait()
+            except Empty:
+                return
+            self._reply(*notification)
 
     def _reply(self, query, target, reply):
         if query:
@@ -63,6 +76,7 @@ class BetaPoller:
         last_update = time.monotonic()
         failures = 0
         while not self.stop.is_set():
+            self._notifications()
             if time.monotonic() - last_update >= 86400:
                 offset = None
             payload = {"timeout": 10, "limit": 10, "allowed_updates": ["message", "callback_query"]}

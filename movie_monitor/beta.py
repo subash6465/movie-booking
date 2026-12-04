@@ -12,12 +12,15 @@ from datetime import UTC, timedelta
 from .config import normalized
 from .core import IST, Show, clock_minutes
 from .delivery import NAMES
+from .discovery import CITIES, exact, release_error, watch_days
 from .identity import preference_matches
 
 MAX_GUESTS = 5
 MAX_WATCHES = 2
 MAX_CATALOGUE = 2
 MAX_DATES = 7
+MAX_SHARED_DATES = 14
+STEPS = ("dates", "theatres", "languages", "formats", "time_windows", "providers", "home")
 FIELDS = {"languages": "Language", "formats": "Format", "theatres": "Theatre"}
 PRESETS = {
     "languages": ("English", "Tamil", "Hindi", "Telugu", "Malayalam", "Kannada"),
@@ -28,6 +31,20 @@ MENU = [[("New alert", "new"), ("My alerts", "watches")]]
 
 def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def choice_key(city, movie):
+    return digest(
+        repr(
+            (
+                city,
+                movie.get("district"),
+                movie.get("bms_path"),
+                movie["title"],
+                movie.get("release"),
+            )
+        )
+    )[:16]
 
 
 def catalogue_app(app):
@@ -98,9 +115,10 @@ class Reply:
 
 
 class BetaBot:
-    def __init__(self, db, admin, app):
+    def __init__(self, db, admin, app, discovery=None):
         self.db = db
         self.admin = admin
+        self.discovery = discovery
         self.set_catalogue(app)
         db.executescript("""
             CREATE TABLE IF NOT EXISTS beta_members (
@@ -131,6 +149,8 @@ class BetaBot:
         future = {day for day in watch["dates"] if day >= today}
         if not future:
             return "Expired"
+        if watch.get("source"):
+            return "Watching"
         entry = self.catalogue.get(watch["catalogue"])
         if (
             not entry
@@ -163,6 +183,49 @@ class BetaBot:
                 routes.setdefault(row["chat"], []).append((row["created"], watch))
         return routes
 
+    def collections(self, routes, settings, at):
+        """One collection per verified identity, shared across private watches."""
+        if self.discovery is None:
+            return list(self.catalogue.values())
+        today = at.astimezone(IST).date().isoformat()
+        groups, legacy = {}, {}
+        for watches in routes.values():
+            for _, watch in watches:
+                source = watch.get("source") or self.catalogue[watch["catalogue"]]
+                key = (watch["city"], exact(watch["movie"]))
+                if not watch.get("source"):
+                    legacy[key] = source
+                group = groups.setdefault(
+                    key,
+                    {
+                        "id": "beta-" + digest(repr(key))[:16],
+                        "movie": watch["movie"],
+                        "city": watch["city"],
+                        "dates": set(),
+                        "providers": {},
+                        "poll_seconds": settings["poll_seconds"],
+                        "beta_shared": True,
+                    },
+                )
+                group["dates"].update(day for day in watch["dates"] if day >= today)
+                group["providers"].update(
+                    {name: source["providers"][name] for name in watch["providers"]}
+                )
+                if source.get("coordinates"):
+                    group["coordinates"] = source["coordinates"]
+        watches = []
+        for key, group in groups.items():
+            old = legacy.get(key)
+            if (
+                old
+                and group["dates"] <= set(old["dates"])
+                and set(group["providers"]) <= old["providers"].keys()
+            ):
+                watches.append(old)
+            else:
+                watches.append({**group, "dates": sorted(group["dates"])})
+        return watches
+
     def eligible(self, routes, target, performance, offers, at):
         watches = [
             watch
@@ -177,10 +240,22 @@ class BetaBot:
             if watches
             and any(
                 offer["provider"] in watch["providers"]
+                and self._matches_source(watch, offer)
                 and preference_matches(Show.from_dict(offer), watch, self.aliases, at)
                 for watch in watches
             )
         ]
+
+    def _matches_source(self, watch, offer):
+        source = watch.get("source")
+        if not source:
+            return True
+        if exact(watch["movie"]) != exact(offer["movie"]):
+            return False
+        settings = source["providers"][offer["provider"]]
+        if offer["provider"] == "district":
+            return offer["movie_id"] == str(settings["content_id"])
+        return offer.get("booking_data", {}).get("event_group") == settings["event_group"]
 
     def handle(self, update, at, username=None):
         """Commit the update and its mutations together before acknowledging it."""
@@ -321,12 +396,28 @@ class BetaBot:
         if action == "confirm":
             self.db.execute("DELETE FROM beta_watches WHERE id=? AND chat=?", (watch_id, chat))
             return Reply(f"Alert #{watch_id} stopped.", MENU)
-        field = "home" if watch["catalogue"] in self.catalogue else "catalogue"
+        field = (
+            "home"
+            if watch.get("source") or watch.get("catalogue") in self.catalogue
+            else "catalogue"
+        )
         draft = {**watch, "id": watch_id, "nonce": secrets.token_hex(5), "field": field}
+        if watch.get("source"):
+            draft.update(
+                browse_city=watch["city"],
+                movies=[watch["source"]["listed"]],
+                coordinates=watch["source"].get("coordinates"),
+            )
         return self._draft_reply(chat, draft, at)
 
     def _begin(self, chat, at):
-        draft = {"nonce": secrets.token_hex(5), "id": None, "field": "catalogue"}
+        if self.discovery:
+            self.discovery.request("cities", "")
+        draft = {
+            "nonce": secrets.token_hex(5),
+            "id": None,
+            "field": "city" if self.discovery else "catalogue",
+        }
         return self._draft_reply(chat, draft, at)
 
     def _draft_reply(self, chat, draft, at, error=None):
@@ -341,7 +432,7 @@ class BetaBot:
 
     def _form(self, draft, at):
         field = draft["field"]
-        entry = self.catalogue.get(draft.get("catalogue"))
+        entry = draft.get("source") or self.catalogue.get(draft.get("catalogue"))
         nonce = draft["nonce"]
 
         def option(label, target):
@@ -349,6 +440,10 @@ class BetaBot:
 
         cancel = [[("Cancel setup", "cancel")]]
         back = [[option("Done", "home"), *cancel[0]]]
+        if self.discovery and field in ("city", "movies", "lookup"):
+            return self._discovery_form(draft, option, cancel, at)
+        if draft.get("source"):
+            back = [[option("Back", "back"), option("Continue", "advance")], *cancel]
         if field == "catalogue" or not entry:
             entries = [
                 [option(f"{item['movie'][:45]} · {item['city'][:16].title()}", f"pick:{key}")]
@@ -363,36 +458,68 @@ class BetaBot:
             return Reply(
                 summary(draft),
                 [
-                    [option("Movie and city", "catalogue"), option("Dates", "dates")],
+                    [
+                        option("Change city or movie", "city" if self.discovery else "catalogue"),
+                        option("Dates", "dates"),
+                    ],
                     [option("Showtimes", "time_windows"), option("Platforms", "providers")],
                     [option(label, key) for key, label in FIELDS.items()],
                     [option("Save alert", "save"), *cancel[0]],
                 ],
             )
         if field == "dates" or field == "providers":
-            values = self._days(entry, at) if field == "dates" else sorted(entry["providers"])
+            page = draft.get("date_page", 0) if field == "dates" else 0
+            if field == "dates" and draft.get("source"):
+                choices = watch_days(entry, at.astimezone(IST).date())
+            else:
+                choices = self._days(entry, at) if field == "dates" else sorted(entry["providers"])
+            values = choices[page * MAX_DATES : (page + 1) * MAX_DATES]
             labels = values if field == "dates" else [NAMES[p] for p in values]
             buttons = [
                 [option(("✓ " if value in draft[field] else "○ ") + label, f"toggle:{value}")]
                 for value, label in zip(values, labels, strict=True)
             ]
-            return Reply(
-                f"Choose {field}, then tap Done.", [*buttons, [option("Select all", "all")], *back]
+            if not draft.get("source"):
+                return Reply(
+                    f"Choose {field}, then tap Done.",
+                    [*buttons, [option("Select all", "all")], *back],
+                )
+            nav = (
+                self._page_buttons(option, "date_page", page, len(choices), MAX_DATES)
+                if field == "dates"
+                else []
             )
+            prompt = (
+                f"{draft['movie']} · Releases {entry['release']}\nChoose up to {MAX_DATES} show dates (IST), or type a date as YYYY-MM-DD."
+                if field == "dates"
+                else "Choose the booking platforms for this alert."
+            )
+            return Reply(prompt, [*buttons, *nav, *back])
         if field == "time_windows":
             return Reply(
                 "Send times in IST, for example 18:00-22:00. Use commas for multiple ranges. "
                 "For date-specific times, start a line with a selected date, for example 2026-12-17 18:00-22:00. "
                 "A date-specific line overrides the default window. Dates without a window allow any time.",
-                [[option("Any time", "any")], *back],
+                [
+                    [option("Morning", "time:08:00-12:00"), option("Evening", "time:17:00-23:59")],
+                    [option("Any time", "any")],
+                    *back,
+                ]
+                if draft.get("source")
+                else [[option("Any time", "any")], *back],
             )
-        options = PRESETS.get(field, ())
-        if field == "theatres":
-            options = self._theatres(entry)
+        options = self._options(entry, field)
+        page = draft.get("filter_page", 0)
         buttons = [
             [option(("✓ " if value in draft[field] else "○ ") + value[:44], f"preset:{i}")]
-            for i, value in enumerate(options)
+            for i, value in enumerate(options[page * 10 : (page + 1) * 10], start=page * 10)
         ]
+        if draft.get("source"):
+            nav = self._page_buttons(option, "filter_page", page, len(options), 10)
+            prompt = f"Choose {FIELDS[field].lower()} for this alert. You can also type an exact name as listed."
+            if not options:
+                prompt = f"The provider hasn’t published {FIELDS[field].lower()} choices yet. Choose Any to continue."
+            return Reply(prompt, [*buttons, *nav, [option("Any", "any")], *back])
         return Reply(
             f"Choose {FIELDS[field].lower()} below, type up to five exact names separated by commas, or choose Any.",
             [*buttons, [option("Any", "any")], *back],
@@ -401,9 +528,349 @@ class BetaBot:
     def _theatres(self, entry):
         return tuple(alias["name"] for alias in self.aliases if alias["city"] == entry["city"])[:8]
 
+    def _options(self, entry, field):
+        if entry.get("release"):
+            return entry.get(field, [])
+        return self._theatres(entry) if field == "theatres" else PRESETS.get(field, ())
+
+    def _page_buttons(self, option, action, page, length, size):
+        buttons = []
+        if page:
+            buttons.append(option("‹ Previous", f"{action}:{page - 1}"))
+        if (page + 1) * size < length:
+            buttons.append(option("Next ›", f"{action}:{page + 1}"))
+        return [buttons] if buttons else []
+
+    def _discovery_form(self, draft, option, cancel, at):
+        if draft["field"] == "city":
+            cities = getattr(self.discovery, "cities", CITIES)
+            page = draft.get("city_page", 0)
+            cities = sorted(cities.items(), key=lambda item: item[1][0])
+            place = [
+                option(label, f"city_pick:{slug}")
+                for slug, (label, _) in cities[page * 10 : (page + 1) * 10]
+            ]
+            buttons = [place[index : index + 2] for index in range(0, len(place), 2)]
+            return Reply(
+                "Choose your city, or type its name.",
+                [
+                    *buttons,
+                    *self._page_buttons(option, "city_page", page, len(cities), 10),
+                    *cancel,
+                ],
+            )
+        if draft.get("pending"):
+            heading = (
+                "Checking the provider’s listing…"
+                if draft["pending"] != "city"
+                else "Finding movies in your city…"
+            )
+            return Reply(heading, [[option("Change city", "city")], *cancel])
+        movies = draft.get("movies", [])
+        today = at.astimezone(IST).date()
+        visible = draft.get("matches")
+        if visible is None:
+            eligible = [i for i, movie in enumerate(movies) if not release_error(movie, today)]
+            rest = [i for i in range(len(movies)) if i not in eligible]
+            visible = (eligible + rest)[:10]
+        cities = getattr(self.discovery, "cities", CITIES)
+        city = cities.get(draft["browse_city"], (draft["browse_city"].title(), ""))[0]
+        buttons = []
+        for i in visible[:10]:
+            movie = movies[i]
+            annotation = (
+                f" · {movie['release'][5:]}"
+                if draft.get("matches") is not None and movie.get("release")
+                else ""
+            )
+            token = choice_key(draft["browse_city"], movie)
+            buttons.append([option(movie["title"][:55] + annotation, f"movie_pick:{token}")])
+        note = ""
+        if draft.get("unavailable"):
+            note = (
+                "\nSome listings are temporarily unavailable from "
+                + " and ".join(draft["unavailable"])
+                + "."
+            )
+        title = f"Movies in {city}. Choose a title below, or type the exact title as it appears on the provider."
+        if draft.get("matches") is not None:
+            title = "Choose the exact listing you meant."
+        if not visible:
+            title = f"No verified titles are available in {city} right now. You can still try an exact title."
+        return Reply(
+            title + note,
+            [
+                *buttons,
+                [option("Change city", "city"), option("Refresh list", "refresh_movies")],
+                *cancel,
+            ],
+        )
+
+    def _request_discovery(self, chat, draft, kind, value, at):
+        draft.update(field="lookup" if kind != "city" else "movies", pending=kind, lookup=value)
+        result = self.discovery.request(kind, draft["browse_city"], value)
+        if result is not None:
+            return self._complete_discovery(chat, draft, result, at)
+        return self._draft_reply(chat, draft, at)
+
+    def discovery_replies(self, at):
+        if not self.discovery:
+            return []
+        self.discovery.reap()
+        replies = []
+        with self.db:
+            for row in self.db.execute("SELECT chat, preferences FROM beta_drafts").fetchall():
+                draft = json.loads(row["preferences"])
+                if not draft.get("pending"):
+                    continue
+                chat = row["chat"]
+                result = self.discovery.request(
+                    draft["pending"], draft["browse_city"], draft.get("lookup")
+                )
+                if result is not None:
+                    replies.append((chat, self._complete_discovery(chat, draft, result, at)))
+        return replies
+
+    def _complete_discovery(self, chat, draft, result, at):
+        kind = draft.pop("pending")
+        lookup = draft.pop("lookup", None)
+        draft["field"] = "movies"
+        if result.get("error"):
+            return self._draft_reply(chat, draft, at, result["error"])
+        if kind == "city":
+            draft.update(
+                movies=result["movies"],
+                coordinates=result.get("coordinates"),
+                unavailable=result.get("unavailable", []),
+                matches=None,
+            )
+        elif kind == "search":
+            found = result["movies"]
+            if len(found) == 1:
+                return self._select_movie(chat, draft, found[0], at)
+            if found:
+                movies = draft.setdefault("movies", [])
+                draft["matches"] = list(range(len(movies), len(movies) + len(found)))
+                movies.extend(found)
+            else:
+                return self._draft_reply(
+                    chat,
+                    draft,
+                    at,
+                    "I couldn’t verify that exact title for this city. Check the spelling and punctuation as listed on District or BookMyShow.",
+                )
+        else:
+            today = at.astimezone(IST).date()
+            error = release_error(result, today)
+            if not error and not result.get("providers"):
+                error = (
+                    "I found the listing, but couldn’t verify a booking provider for this city yet."
+                )
+            if error:
+                return self._draft_reply(chat, draft, at, error)
+            previous = draft.get("source", {})
+            city = draft["browse_city"]
+            source = {
+                **{key: result[key] for key in ("title", "release", "local", "providers")},
+                **{key: result.get(key, []) for key in FIELDS},
+                "coordinates": draft.get("coordinates"),
+                "city": city,
+                "listed": lookup,
+            }
+            if "district" in source["providers"] and not source["coordinates"]:
+                del source["providers"]["district"]
+            if not source["providers"]:
+                return self._draft_reply(
+                    chat,
+                    draft,
+                    at,
+                    "The city’s booking location couldn’t be verified. Try again later.",
+                )
+            same = previous.get("title") == source["title"] and previous.get("city") == city
+            draft.update(
+                source=source,
+                movie=source["title"],
+                city=city,
+                field="dates",
+                date_page=0,
+                filter_page=0,
+            )
+            if not same:
+                draft.update(
+                    dates=[],
+                    providers=sorted(source["providers"]),
+                    time_windows={},
+                    languages=[],
+                    formats=[],
+                    theatres=[],
+                )
+            else:
+                draft["providers"] = [
+                    p for p in draft["providers"] if p in source["providers"]
+                ] or sorted(source["providers"])
+        return self._draft_reply(chat, draft, at)
+
+    def _select_movie(self, chat, draft, movie, at):
+        # Listing dates can reject obviously ineligible releases without fetching a detail page.
+        error = release_error(movie, at.astimezone(IST).date()) if movie.get("release") else None
+        if error:
+            return self._draft_reply(chat, draft, at, error)
+        return self._request_discovery(chat, draft, "detail", movie, at)
+
+    def _guided_action(self, chat, draft, name, value, text, callback, at):
+        field = draft["field"]
+        source = draft.get("source")
+        cities = getattr(self.discovery, "cities", CITIES)
+        if callback and name == "city":
+            draft.pop("pending", None)
+            draft.update(field="city", city_page=0)
+        elif field == "city":
+            city = (
+                value
+                if callback and name == "city_pick"
+                else next(
+                    (
+                        slug
+                        for slug, (label, bms_slug) in cities.items()
+                        if exact(text) in (exact(label), slug, bms_slug)
+                    ),
+                    None,
+                )
+                if not callback
+                else None
+            )
+            if city in cities:
+                draft.update(browse_city=city, movies=[], matches=None, unavailable=[])
+                return self._request_discovery(chat, draft, "city", None, at)
+            if (
+                callback
+                and name == "city_page"
+                and value.isdecimal()
+                and int(value) * 10 < len(cities)
+            ):
+                draft["city_page"] = int(value)
+            elif not callback:
+                return self._draft_reply(
+                    chat, draft, at, "Choose a city from the list or type its listed name."
+                )
+        elif field in ("movies", "lookup"):
+            if draft.get("pending"):
+                return self._draft_reply(chat, draft, at)
+            movies = draft.get("movies", [])
+            if callback and name == "refresh_movies":
+                return self._request_discovery(chat, draft, "city", None, at)
+            if callback and name == "movie_pick":
+                movie = next(
+                    (movie for movie in movies if choice_key(draft["browse_city"], movie) == value),
+                    None,
+                )
+                if movie:
+                    return self._select_movie(chat, draft, movie, at)
+            if not callback and 1 <= len(text) <= 160:
+                indices = [
+                    i for i, movie in enumerate(movies) if exact(movie["title"]) == exact(text)
+                ]
+                if len(indices) == 1:
+                    return self._select_movie(chat, draft, movies[indices[0]], at)
+                if indices:
+                    draft["matches"] = indices
+                else:
+                    return self._request_discovery(chat, draft, "search", text, at)
+        elif source:
+            try:
+                self._guided_preferences(draft, name, value, text, callback, at)
+            except ValueError as exc:
+                return self._draft_reply(chat, draft, at, str(exc))
+        return self._draft_reply(chat, draft, at)
+
+    def _guided_preferences(self, draft, name, value, text, callback, at):
+        field = draft["field"]
+        entry = draft["source"]
+        days = watch_days(entry, at.astimezone(IST).date())
+
+        def advance():
+            if field in ("dates", "providers") and not draft[field]:
+                raise ValueError(f"Choose at least one of the listed {field}.")
+            draft.update(field=STEPS[STEPS.index(field) + 1], filter_page=0)
+
+        if callback and name in STEPS:
+            draft.update(field=name, filter_page=0, date_page=0)
+        elif callback and name == "back":
+            draft.update(
+                field=STEPS[STEPS.index(field) - 1] if field != "dates" else "movies", filter_page=0
+            )
+        elif callback and name == "advance" and field != "home":
+            advance()
+        elif callback and name in ("date_page", "filter_page") and value.isdecimal():
+            limit, size = (
+                (len(days), MAX_DATES)
+                if field == "dates"
+                else (len(self._options(entry, field)), 10)
+            )
+            if int(value) * size < limit:
+                draft[name] = int(value)
+        elif field in ("dates", "providers", *FIELDS) and (
+            not callback or name in ("toggle", "preset", "any")
+        ):
+            options = (
+                days
+                if field == "dates"
+                else list(entry["providers"])
+                if field == "providers"
+                else self._options(entry, field)
+            )
+            limit = MAX_DATES if field == "dates" else 5
+            selected = set(draft[field])
+            if not callback:
+                # Theatre labels themselves often contain commas.
+                parts = [text] if field == "theatres" else text.split(",")
+                options_by_name = {exact(item): item for item in options}
+                if any(exact(part) not in options_by_name for part in parts):
+                    raise ValueError("Use an exact name or date shown in the list.")
+                selected.update(options_by_name[exact(part)] for part in parts)
+            elif name == "any" and field in FIELDS:
+                draft[field] = []
+                advance()
+                return
+            elif name == "toggle" and value in options:
+                selected ^= {value}
+            elif (
+                name == "preset"
+                and field in FIELDS
+                and value.isdecimal()
+                and int(value) < len(options)
+            ):
+                selected ^= {options[int(value)]}
+            if len(selected) > limit:
+                raise ValueError(f"Choose up to {limit} values.")
+            draft[field] = sorted(selected)
+            if field == "dates":
+                draft["time_windows"] = {
+                    k: v for k, v in draft["time_windows"].items() if k == "*" or k in selected
+                }
+        elif field == "time_windows" and (not callback or name in ("any", "time")):
+            draft[field] = (
+                {} if name == "any" else parse_windows(value if callback else text, draft["dates"])
+            )
+            advance()
+
     def _draft_action(self, chat, draft, text, callback, at):
         field = draft["field"]
         entry = self.catalogue.get(draft.get("catalogue"))
+        if self.discovery and (
+            draft.get("source")
+            or field in ("city", "movies", "lookup")
+            or (callback and text.endswith(":city"))
+        ):
+            nonce, _, action = text.partition(":") if callback else (None, None, "")
+            if callback and nonce != draft["nonce"]:
+                return Reply(
+                    "That setup screen expired. Open your alerts or start a new setup.", MENU
+                )
+            name, _, value = action.partition(":")
+            if name == "save" and field == "home" and draft.get("source"):
+                return self._save(chat, draft, at)
+            return self._guided_action(chat, draft, name, value, text, callback, at)
         if callback:
             nonce, _, action = text.partition(":")
             if nonce != draft["nonce"]:
@@ -480,7 +947,27 @@ class BetaBot:
     def _save(self, chat, draft, at):
         if not draft["dates"] or not draft["providers"]:
             return self._draft_reply(chat, draft, at, "Select at least one date and platform.")
-        watch = {k: v for k, v in draft.items() if k not in ("id", "nonce", "field")}
+        keys = {
+            "catalogue",
+            "movie",
+            "city",
+            "dates",
+            "providers",
+            "time_windows",
+            *FIELDS,
+            "source",
+        }
+        watch = {k: v for k, v in draft.items() if k in keys}
+        if draft.get("source"):
+            today = at.astimezone(IST).date()
+            error = release_error(draft["source"], today)
+            if not error and not set(watch["dates"]) <= set(watch_days(draft["source"], today)):
+                error = "Some selected dates have passed. Choose your show dates again."
+            if not error:
+                error = self._collection_limit(chat, watch, draft["id"], at)
+            if error:
+                return self._draft_reply(chat, draft, at, error)
+            watch.pop("catalogue", None)
         if self._state(watch, at) != "Watching":
             return self._draft_reply(
                 chat, draft, at, "Review the dates, platforms and catalogue selection."
@@ -520,3 +1007,31 @@ class BetaBot:
             f"Alert #{watch_id} saved. I’ll send new matching booking openings here.\n\n{summary(watch)}",
             MENU,
         )
+
+    def _collection_limit(self, chat, proposed, replaced, at):
+        routes = self.routes(at)
+        if replaced is not None:
+            old = dict(self._watches(chat)).get(replaced)
+            for index, (_, watch) in enumerate(routes.get(chat, [])):
+                if watch == old:
+                    del routes[chat][index]
+                    break
+        routes.setdefault(chat, []).append((at.isoformat(), proposed))
+        keys = {}
+        today = at.astimezone(IST).date().isoformat()
+        for watches in routes.values():
+            for _, watch in watches:
+                source = watch.get("source") or self.catalogue[watch["catalogue"]]
+                key = (watch["city"], exact(watch["movie"]))
+                days, identities = keys.setdefault(key, (set(), {}))
+                days.update(day for day in watch["dates"] if day >= today)
+                for provider in watch["providers"]:
+                    config = source["providers"][provider]
+                    identifier = config.get("content_id") or config.get("event_group")
+                    if identities.setdefault(provider, identifier) != identifier:
+                        return "Another edition of this title is being watched in that city. Try again once its watch ends."
+                if len(days) > MAX_SHARED_DATES:
+                    return "This movie already has the maximum number of dates being watched. Choose fewer dates."
+        if len(keys) > MAX_CATALOGUE:
+            return f"The beta is already watching {MAX_CATALOGUE} movie and city combinations. Try again when a watch ends."
+        return None

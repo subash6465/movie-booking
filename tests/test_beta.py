@@ -310,6 +310,7 @@ class BetaBoundaryTests(unittest.TestCase):
         stop, wake = threading.Event(), threading.Event()
         with telegram_server(replies) as (url, requests):
             bot = Mock()
+            bot.discovery_replies.return_value = []
             bot.handle.return_value = (
                 "button",
                 "2",

@@ -12,14 +12,16 @@ chat that saved the watch.
    the hidden prompt and send the one-time setup message to the new bot from
    your own private chat. The helper writes the beta token and admin chat ID
    to `.env`. Use `.venv\Scripts\python.exe` on Windows.
-2. Copy `watches.example.json` to `config.beta.json` and update the catalogue.
-   The sample has one movie and city. Add up to two verified movie/city pairs
-   total, each with up to seven explicit calendar dates and verified platform
-   IDs. Keep the collection settings and provider IDs in this file. Guests can
-   choose among its movies, cities, dates and platforms. Theatre buttons come
-   from reviewed aliases. Guests can also enter exact theatre, format and
-   language names. See [configuration](configuration.md) for provider identity
-   and alias fields.
+2. Copy `watches.example.json` to `config.beta.json` for the monitor settings
+   and compatibility with previous saved alerts. New alerts use the public
+   city and movie catalogues. The bot shows up to ten titles for the chosen
+   city. Guests can type the exact title to search the rest of the catalogue.
+   The bot requires a published release date on or before the same day in the
+   following calendar month (IST). Currently showing films remain eligible.
+   Guests select dates, theatres, languages, formats, showtimes and platforms,
+   then review and save. The bot uses published choice labels where available.
+   An upstream outage shows partial coverage, including the verified fallback
+   city list when the full shared region index cannot load.
 3. Validate the catalogue, then start the beta in the foreground for a smoke
    test. Use this command only with a dedicated beta token and state database.
 
@@ -61,6 +63,9 @@ helper supports a separate beta source and destination through its CLI options.
   expired, or paused following a catalogue change. Editing criteria starts the
   updated alert from the time of the edit. Stopping an alert cancels future
   sends for it, including queued alerts waiting for booking confirmation.
+- Guests can browse any available shared city. The beta polls up to two
+  distinct movie/city combinations at a time, with at most fourteen dates
+  shared across watches for one combination and seven dates per watch.
 - Existing listings are silently baselined. A guest gets one alert per matching
   performance, even if several of their watches match it. Provider readiness
   checks and cross-platform deduplication follow the normal monitor policy.

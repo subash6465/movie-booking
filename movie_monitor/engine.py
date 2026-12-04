@@ -17,6 +17,7 @@ from .bms import Catalogue, CinemaCollector
 from .config import generation, load_app
 from .core import IST, Observation, now, resolve_date
 from .delivery import deliver
+from .discovery import Discovery
 from .http import HttpClient
 from .ports import NotificationSender, ProviderCollector
 from .providers import Collector
@@ -105,14 +106,18 @@ def run(
     report_due = 0
     report_path = Path(report_path) if report_path else root / "latest.json"
     readiness = ReadinessGate(app, wake=wake) if sender else None
-    beta = BetaBot(state.db, beta_admin, app) if beta_admin is not None else None
+    discovery = Discovery(wake) if beta_admin is not None else None
+    beta = BetaBot(state.db, beta_admin, app, discovery) if discovery else None
     poller = BetaPoller(sender, beta, stop, wake) if beta else None
+    collections = app["watches"] if not beta else []
 
     def emit(job, batch, obs):
         events.put((job, batch, obs))
         wake.set()
 
     def accept(job, obs):
+        if job.watch.get("beta_shared") and obs.requested_date not in job.watch["dates"]:
+            return  # A private watch can be stopped while this scan is in flight.
         try:
             accepted = state.ingest(
                 job.key, job.watch, obs, app["theatre_aliases"], freshness=app["freshness_seconds"]
@@ -161,7 +166,7 @@ def run(
 
     def sync_jobs():
         desired = {}
-        for watch in app["watches"]:
+        for watch in collections:
             if not watch.get("enabled", True):
                 continue
             key = generation(watch)
@@ -169,6 +174,10 @@ def run(
                 job_key = (key, provider)
                 if job_key in jobs:
                     job = jobs[job_key]
+                    if job.watch["dates"] != watch["dates"]:
+                        job.due = 0
+                        if job.cinema:
+                            job.cinema.seen_version = None
                     job.watch = watch
                     if job.cinema:
                         job.cinema.background_checks = app["bms_background_checks"]
@@ -232,6 +241,8 @@ def run(
                         app = updated
                         if beta:
                             beta.set_catalogue(app)
+                        else:
+                            collections = app["watches"]
                         if readiness:
                             readiness.app = app
                             readiness.prober.timeout = app["readiness_timeout_seconds"]
@@ -254,6 +265,12 @@ def run(
                     config_error = error
             if poller:
                 poller.process_one()
+            routes = beta.routes(now()) if beta else None
+            if beta:
+                selected = beta.collections(routes, app, now())
+                if selected != collections:
+                    collections = selected
+                    sync_jobs()
             for job_key, job in list(jobs.items()):
                 drain()
                 if job.future and job.future.done():
@@ -336,14 +353,13 @@ def run(
                     job.collector.close()
                     retired.remove(job)
             active = {job.key for job in jobs.values()}
-            routes = beta.routes(now()) if beta else None
             delivery = (
                 deliver(
                     state,
                     sender,
                     active,
                     routes.keys() if beta else targets,
-                    app,
+                    {**app, "watches": collections} if beta else app,
                     readiness=readiness,
                     last_sent=last_sent,
                     stop=stop,
@@ -361,7 +377,7 @@ def run(
                 "running": True,
                 "telegram_enabled": bool(sender),
                 "config_error": config_error,
-                "watches": [w["id"] for w in app["watches"] if w.get("enabled", True)],
+                "watches": [w["id"] for w in collections if w.get("enabled", True)],
                 "providers": list(health.values()),
                 "state": state.status(),
                 "delivery": delivery,
@@ -400,6 +416,8 @@ def run(
         stop.set()
         if poller:
             poller.close()
+        if discovery:
+            discovery.close()
         executor.shutdown(wait=True, cancel_futures=True)
         if readiness:
             readiness.close()
