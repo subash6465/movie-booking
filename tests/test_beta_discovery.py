@@ -103,6 +103,8 @@ class FakeDiscovery:
         )
         self.cities_requested = []
         self.both = False
+        self.upcoming = []
+        self.details_requested = []
 
     def movie(self, title, content_id, release="2029-12-24"):
         return {
@@ -123,7 +125,8 @@ class FakeDiscovery:
                 "unavailable": ["BookMyShow"],
             }
         if kind == "search":
-            return {"movies": []}
+            return {"movies": self.upcoming}
+        self.details_requested.append(value["title"])
         providers = {"district": value["district"]}
         if self.both:
             providers["bookmyshow"] = {"event_group": "EG123", "region_code": "CHEN"}
@@ -169,7 +172,7 @@ class GuidedFlow(unittest.TestCase):
             10,
         )
         self.assertIn("BookMyShow", movies.text)
-        self.assertIn("couldn’t verify", self.update("Movie 111", 1).text)
+        self.assertIn("couldn’t find", self.update("unlisted xyz", 1).text)
         self.assertIn("within one month", self.update("Far Away", 1).text)
         self.assertIn("no confirmed release date", self.update("No date", 1).text)
         dates = self.update("Movie 11", 1)
@@ -278,3 +281,39 @@ class GuidedFlow(unittest.TestCase):
         self.assertEqual(self.bot._effective_watch(watch)["providers"], ["bookmyshow", "district"])
         watch["source"] = {"providers": {"district": {"content_id": "999999"}}}
         self.assertEqual(self.bot._effective_watch(watch)["providers"], ["district"])
+
+    def test_partial_title_suggests_listings_and_requires_confirmation(self):
+        self.discovery.movies = [
+            self.discovery.movie("Avengers: Doomsday", "176735"),
+            self.discovery.movie("Avengers: Secret Wars", "300", "2030-01-02"),
+        ]
+        self.update("/new", 1)
+        self.update("Chennai", 1)
+        result = self.update("avengers", 1)
+        self.assertIn("Choose the exact listing", result.text)
+        self.assertEqual(self.discovery.details_requested, [])
+        far = self.press(result, "Avengers: Secret Wars · 01-02", 1)
+        self.assertIn("within one month", far.text)
+        self.assertEqual(self.discovery.details_requested, [])
+        result = self.update("Avengrs Domsday", 1)
+        self.assertIn("Choose the exact listing", result.text)
+        self.assertEqual(self.discovery.details_requested, [])
+        dates = self.press(result, "Avengers: Doomsday · 12-24", 1)
+        self.assertIn("show dates", dates.text)
+        self.assertEqual(self.discovery.details_requested, ["Avengers: Doomsday"])
+        self.assertEqual(self.bot.routes(AT), {})
+
+    def test_one_upcoming_suggestion_also_requires_confirmation(self):
+        self.discovery.upcoming = [
+            {**self.discovery.movie("The Space Pilot", "555"), "local": False}
+        ]
+        self.update("/new", 1)
+        self.update("Chennai", 1)
+        result = self.update("Space Pil", 1)
+        self.assertIn("Choose the exact listing", result.text)
+        self.assertEqual(self.discovery.details_requested, [])
+        result = self.update("The Space Pilot", 1)
+        self.assertIn("Choose the exact listing", result.text)
+        self.assertEqual(self.discovery.details_requested, [])
+        self.press(result, "The Space Pilot · 12-24", 1)
+        self.assertEqual(self.discovery.details_requested, ["The Space Pilot"])

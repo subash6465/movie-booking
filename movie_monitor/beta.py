@@ -8,11 +8,10 @@ import re
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, timedelta
-from difflib import SequenceMatcher
 
 from .config import normalized
 from .core import IST, Show, clock_minutes
-from .discovery import CITIES, exact, release_error, watch_days
+from .discovery import CITIES, exact, name_matches, release_error, watch_days
 from .identity import preference_matches
 
 MAX_GUESTS = 5
@@ -46,33 +45,6 @@ def choice_key(city, movie):
             )
         )
     )[:16]
-
-
-def theatre_matches(query, options):
-    words = normalized(query).split()
-    if not words:
-        return []
-    phrase = " ".join(words)
-    compact = "".join(words)
-    matches = []
-    for index, label in enumerate(options):
-        name = normalized(label)
-        if name == phrase:
-            score = 3
-        elif len(compact) >= 2 and compact in name.replace(" ", ""):
-            score = 2
-        elif len(phrase) >= 4:
-            tokens = name.split()
-            candidates = (" ".join(tokens[i : i + len(words)]) for i in range(len(tokens)))
-            score = max(
-                (SequenceMatcher(None, phrase, candidate).ratio() for candidate in candidates),
-                default=0,
-            )
-        else:
-            score = 0
-        if score >= 0.82:
-            matches.append((-score, index))
-    return [index for _, index in sorted(matches)]
 
 
 def catalogue_app(app):
@@ -612,7 +584,7 @@ class BetaBot:
 
     def _filter_indices(self, draft, field, options):
         query = draft.get("theatre_query") if field == "theatres" else None
-        return theatre_matches(query, options) if query else range(len(options))
+        return name_matches(query, options) if query else range(len(options))
 
     def _option_index(self, field, value, options):
         origin, _, index = value.partition(":")
@@ -679,11 +651,11 @@ class BetaBot:
                 + " and ".join(draft["unavailable"])
                 + "."
             )
-        title = f"Movies in {city}. Choose a title below, or type the exact title as it appears on the provider."
+        title = f"Movies in {city}. Choose a title below, or type a movie name to search."
         if draft.get("matches") is not None:
             title = "Choose the exact listing you meant."
         if not visible:
-            title = f"No verified titles are available in {city} right now. You can still try an exact title."
+            title = f"No titles to show in {city}. Try another movie name or refresh the list."
         return Reply(
             title + note,
             [
@@ -723,6 +695,8 @@ class BetaBot:
         lookup = draft.pop("lookup", None)
         draft["field"] = "movies"
         if result.get("error"):
+            if kind == "search" and draft.get("matches"):
+                return self._draft_reply(chat, draft, at)
             return self._draft_reply(chat, draft, at, result["error"])
         if kind == "city":
             draft.update(
@@ -733,18 +707,16 @@ class BetaBot:
             )
         elif kind == "search":
             found = result["movies"]
-            if len(found) == 1:
-                return self._select_movie(chat, draft, found[0], at)
-            if found:
-                movies = draft.setdefault("movies", [])
-                draft["matches"] = list(range(len(movies), len(movies) + len(found)))
-                movies.extend(found)
-            else:
+            movies = draft.setdefault("movies", [])
+            known = {movie["district"]["content_id"] for movie in movies if movie.get("district")}
+            movies.extend(movie for movie in found if movie["district"]["content_id"] not in known)
+            draft["matches"] = name_matches(lookup, [movie["title"] for movie in movies])
+            if not draft["matches"]:
                 return self._draft_reply(
                     chat,
                     draft,
                     at,
-                    "I couldn’t verify that exact title for this city. Check the spelling and punctuation as listed on District or BookMyShow.",
+                    "I couldn’t find a matching title. Try a different name.",
                 )
         else:
             today = at.astimezone(IST).date()
@@ -854,11 +826,12 @@ class BetaBot:
                 indices = [
                     i for i, movie in enumerate(movies) if exact(movie["title"]) == exact(text)
                 ]
-                if len(indices) == 1:
+                if len(indices) == 1 and movies[indices[0]]["local"]:
                     return self._select_movie(chat, draft, movies[indices[0]], at)
                 if indices:
                     draft["matches"] = indices
                 else:
+                    draft["matches"] = name_matches(text, [movie["title"] for movie in movies])
                     return self._request_discovery(chat, draft, "search", text, at)
         elif source:
             try:

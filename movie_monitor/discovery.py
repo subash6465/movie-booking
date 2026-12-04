@@ -10,8 +10,10 @@ from calendar import monthrange
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
+from difflib import SequenceMatcher
 from urllib.parse import urlsplit
 
+from .config import normalized
 from .core import IST, objects
 from .http import FetchError, HttpClient
 from .providers.common import JsonScripts, bms_state, next_data
@@ -54,6 +56,34 @@ BMS = "https://in.bookmyshow.com"
 
 def exact(value):
     return " ".join(value.split()).casefold() if isinstance(value, str) else ""
+
+
+def name_matches(query, options):
+    """Rank labels for suggestions. Provider identity is verified separately."""
+    words = normalized(query).split()
+    if not words:
+        return []
+    phrase = " ".join(words)
+    compact = "".join(words)
+    matches = []
+    for index, label in enumerate(options):
+        name = normalized(label)
+        if name == phrase:
+            score = 3
+        elif len(compact) >= 2 and compact in name.replace(" ", ""):
+            score = 2
+        elif len(phrase) >= 4:
+            tokens = name.split()
+            candidates = (" ".join(tokens[i : i + len(words)]) for i in range(len(tokens)))
+            score = max(
+                (SequenceMatcher(None, phrase, candidate).ratio() for candidate in candidates),
+                default=0,
+            )
+        else:
+            score = 0
+        if score >= 0.82:
+            matches.append((-score, index))
+    return [index for _, index in sorted(matches)]
 
 
 def next_month(day):
@@ -332,6 +362,7 @@ class Discovery:
         self.bms_retry_at = 0
         self.cities = dict(CITIES)
         self.theatre_cache = {}
+        self.upcoming_cache = (0, [])
 
     def request(self, kind, city, value=None):
         key = (kind, city, repr(value))
@@ -398,10 +429,14 @@ class Discovery:
             if kind == "city":
                 return self._city(client, city)
             if kind == "search":
-                upcoming, _ = district_list(
-                    district_payload(client.get(DISTRICT + "/movies/upcoming-movies").text)
-                )
-                return {"movies": [m for m in upcoming if exact(m["title"]) == exact(value)]}
+                expires, upcoming = self.upcoming_cache
+                if time.monotonic() >= expires:
+                    upcoming, _ = district_list(
+                        district_payload(client.get(DISTRICT + "/movies/upcoming-movies").text)
+                    )
+                    self.upcoming_cache = (time.monotonic() + 900, upcoming)
+                indices = name_matches(value, [movie["title"] for movie in upcoming])
+                return {"movies": [upcoming[i] for i in indices[:10]]}
             return self._detail(client, city, value)
         finally:
             client.close()

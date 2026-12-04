@@ -15,7 +15,8 @@ chat that saved the watch.
 2. Copy `watches.example.json` to `config.beta.json` for the monitor settings
    and compatibility with previous saved alerts. New alerts use the public
    city and movie catalogues. The bot shows up to ten titles for the chosen
-   city. Guests can type the exact title to search the rest of the catalogue.
+   city. Guests can type all or part of a movie name to search the rest of the
+   catalogue. Close spellings show suggestions to confirm.
    The bot requires a published release date on or before the same day in the
    following calendar month (IST). Currently showing films remain eligible.
    Guests select dates, theatres, languages, formats and showtimes, then review
