@@ -57,6 +57,13 @@ class BetaPoller:
                 logger.info("Beta callback acknowledgement failed: %s", exc)
         if reply:
             try:
+                if reply.edit_id:
+                    try:
+                        self.telegram.edit(target, reply.edit_id, reply.text, buttons=reply.buttons)
+                        return
+                    except DeliveryError as exc:
+                        if exc.code != 400:
+                            raise
                 self.telegram.send(target, reply.text, buttons=reply.buttons)
             except DeliveryError as exc:
                 logger.warning("Beta command reply failed: %s", exc)

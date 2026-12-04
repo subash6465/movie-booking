@@ -102,6 +102,7 @@ class FakeDiscovery:
             [self.movie("Far Away", "200", "2030-01-02"), self.movie("No date", "201", None)]
         )
         self.cities_requested = []
+        self.both = False
 
     def movie(self, title, content_id, release="2029-12-24"):
         return {
@@ -123,10 +124,17 @@ class FakeDiscovery:
             }
         if kind == "search":
             return {"movies": []}
+        providers = {"district": value["district"]}
+        if self.both:
+            providers["bookmyshow"] = {"event_group": "EG123", "region_code": "CHEN"}
         return {
             **value,
-            "providers": {"district": value["district"]},
-            "theatres": ["Liberty, Main Road"],
+            "providers": providers,
+            "theatres": [
+                "Liberty, Main Road",
+                *(f"Cinema {i}" for i in range(10)),
+                "Varadharaja Cinemas 4K RGB Laser Projection, Chennai",
+            ],
             "languages": ["Tamil"],
             "formats": ["IMAX"],
         }
@@ -171,13 +179,15 @@ class GuidedFlow(unittest.TestCase):
         theatre = self.press(dates, "Continue", 1)
         self.assertIn("Liberty, Main Road", str(theatre.buttons))
         theatre = self.update("Liberty, Main Road", 1)
+        theatre = self.press(theatre, "○ Liberty, Main Road", 1)
         languages = self.press(theatre, "Continue", 1)
         languages = self.press(languages, "○ Tamil", 1)
         formats = self.press(languages, "Continue", 1)
         formats = self.press(formats, "○ IMAX", 1)
         times = self.press(formats, "Continue", 1)
-        providers = self.press(times, "Evening", 1)
-        review = self.press(providers, "Continue", 1)
+        times = self.press(times, "○ Evening", 1)
+        review = self.press(times, "Continue", 1)
+        self.assertNotIn("Platforms", str(review.buttons))
         saved = self.press(review, "Save alert", 1)
         for text in (
             "saved",
@@ -186,7 +196,6 @@ class GuidedFlow(unittest.TestCase):
             "Tamil",
             "IMAX",
             "17:00–23:59",
-            "District",
         ):
             self.assertIn(text, saved.text)
         watches = self.bot.collections(self.bot.routes(AT), self.app, AT)
@@ -196,6 +205,56 @@ class GuidedFlow(unittest.TestCase):
             generation(watches[0]), generation({**watches[0], "dates": ["2029-12-26"]})
         )
         self.assertEqual(self.bot.routes(AT + timedelta(days=26)), {})
+
+    def test_dates_and_theatres_keep_selections_across_pages_and_search(self):
+        self.discovery.both = True
+        self.update("/new", 1)
+        self.update("Chennai", 1)
+        dates = self.update("Movie 11", 1)
+        dates = self.press(dates, "○ 2029-12-24", 1)
+        self.assertEqual(dates.edit_id, 42)
+        dates = self.press(dates, "○ 2029-12-25", 1)
+        dates = self.press(dates, "Next ›", 1)
+        self.assertIn("2 selected", dates.text)
+        dates = self.press(dates, "○ 2029-12-31", 1)
+        dates = self.press(dates, "○ 2030-01-01", 1)
+        dates = self.press(dates, "‹ Previous", 1)
+        self.assertIn("4 selected", dates.text)
+        self.assertIn("✓ 2029-12-24", str(dates.buttons))
+
+        theatre = self.press(dates, "Continue", 1)
+        theatre = self.press(theatre, "○ Liberty, Main Road", 1)
+        theatre = self.press(theatre, "Next ›", 1)
+        theatre = self.press(theatre, "○ Cinema 9", 1)
+        theatre = self.update("VARADHARAJA", 1)
+        self.assertEqual(theatre.edit_id, 42)
+        self.assertIn("2 selected", theatre.text)
+        theatre = self.update("Varadraja", 1)
+        theatre = self.press(theatre, "○ Varadharaja Cinemas 4K RGB Laser Projection, Chennai", 1)
+        theatre = self.press(theatre, "Show all theatres", 1)
+        self.assertIn("3 selected", theatre.text)
+        self.assertIn("✓ Liberty, Main Road", str(theatre.buttons))
+
+        languages = self.press(theatre, "Continue", 1)
+        formats = self.press(languages, "Any", 1)
+        times = self.press(formats, "Any", 1)
+        times = self.press(times, "○ Morning", 1)
+        times = self.press(times, "○ Evening", 1)
+        self.assertIn("✓ Morning", str(times.buttons))
+        review = self.press(times, "Continue", 1)
+        self.assertIn("08:00–12:00, 17:00–23:59", review.text)
+        self.assertNotIn("Platforms", str(review.buttons))
+        self.press(review, "Save alert", 1)
+        created, watch = self.bot.routes(AT)["1"][0]
+        self.assertEqual(watch["dates"], ["2029-12-24", "2029-12-25", "2029-12-31", "2030-01-01"])
+        self.assertEqual(len(watch["theatres"]), 3)
+        self.assertEqual(watch["providers"], ["bookmyshow", "district"])
+        with self.state.db:
+            self.state.db.execute(
+                "UPDATE beta_watches SET preferences=?",
+                (json.dumps({**watch, "providers": ["district"]}),),
+            )
+        self.assertEqual(self.bot.routes(AT)["1"][0], (created, watch))
 
     def test_old_movie_keyboard_cannot_choose_a_different_city_listing(self):
         self.update("/new", 1)
@@ -208,3 +267,14 @@ class GuidedFlow(unittest.TestCase):
         self.update("Mumbai", 1)
         result = self.update(old, 1, callback=True)
         self.assertIn("Movies in Mumbai", result.text)
+
+    def test_known_provider_link_requires_verified_film_identity(self):
+        known = self.app["watches"][0]
+        watch = {
+            "movie": known["movie"],
+            "city": known["city"],
+            "source": {"providers": {"district": known["providers"]["district"]}},
+        }
+        self.assertEqual(self.bot._effective_watch(watch)["providers"], ["bookmyshow", "district"])
+        watch["source"] = {"providers": {"district": {"content_id": "999999"}}}
+        self.assertEqual(self.bot._effective_watch(watch)["providers"], ["district"])

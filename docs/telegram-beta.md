@@ -18,8 +18,9 @@ chat that saved the watch.
    city. Guests can type the exact title to search the rest of the catalogue.
    The bot requires a published release date on or before the same day in the
    following calendar month (IST). Currently showing films remain eligible.
-   Guests select dates, theatres, languages, formats, showtimes and platforms,
-   then review and save. The bot uses published choice labels where available.
+   Guests select dates, theatres, languages, formats and showtimes, then review
+   and save. The keyboard updates in place and keeps selections across pages.
+   The bot checks every platform with a verified listing for the movie and city.
    An upstream outage shows partial coverage, including the verified fallback
    city list when the full shared region index cannot load.
 3. Validate the catalogue, then start the beta in the foreground for a smoke
@@ -58,7 +59,7 @@ helper supports a separate beta source and destination through its CLI options.
   removes a guest, stops their alerts, and frees the seat. Share a fresh invite
   to grant access again.
 - Guests can save two active alerts. They can choose the date, time in IST,
-  theatre, language, format, and booking platform, or choose any for optional
+  theatre, language and format, or choose any for optional
   criteria. **My alerts** shows saved settings and whether an alert is watching,
   expired, or paused following a catalogue change. Editing criteria starts the
   updated alert from the time of the edit. Stopping an alert cancels future

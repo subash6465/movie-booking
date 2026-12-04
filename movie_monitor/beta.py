@@ -8,10 +8,10 @@ import re
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, timedelta
+from difflib import SequenceMatcher
 
 from .config import normalized
 from .core import IST, Show, clock_minutes
-from .delivery import NAMES
 from .discovery import CITIES, exact, release_error, watch_days
 from .identity import preference_matches
 
@@ -20,7 +20,8 @@ MAX_WATCHES = 2
 MAX_CATALOGUE = 2
 MAX_DATES = 7
 MAX_SHARED_DATES = 14
-STEPS = ("dates", "theatres", "languages", "formats", "time_windows", "providers", "home")
+STEPS = ("dates", "theatres", "languages", "formats", "time_windows", "home")
+TIME_PRESETS = {"Morning": "08:00-12:00", "Evening": "17:00-23:59"}
 FIELDS = {"languages": "Language", "formats": "Format", "theatres": "Theatre"}
 PRESETS = {
     "languages": ("English", "Tamil", "Hindi", "Telugu", "Malayalam", "Kannada"),
@@ -45,6 +46,33 @@ def choice_key(city, movie):
             )
         )
     )[:16]
+
+
+def theatre_matches(query, options):
+    words = normalized(query).split()
+    if not words:
+        return []
+    phrase = " ".join(words)
+    compact = "".join(words)
+    matches = []
+    for index, label in enumerate(options):
+        name = normalized(label)
+        if name == phrase:
+            score = 3
+        elif len(compact) >= 2 and compact in name.replace(" ", ""):
+            score = 2
+        elif len(phrase) >= 4:
+            tokens = name.split()
+            candidates = (" ".join(tokens[i : i + len(words)]) for i in range(len(tokens)))
+            score = max(
+                (SequenceMatcher(None, phrase, candidate).ratio() for candidate in candidates),
+                default=0,
+            )
+        else:
+            score = 0
+        if score >= 0.82:
+            matches.append((-score, index))
+    return [index for _, index in sorted(matches)]
 
 
 def catalogue_app(app):
@@ -103,7 +131,6 @@ def summary(watch):
                 for field, label in FIELDS.items()
                 if (values := ", ".join(watch[field]) or "Any")
             ),
-            "Platforms: " + (", ".join(NAMES[p] for p in watch["providers"]) or "Choose platforms"),
         ]
     )
 
@@ -112,6 +139,7 @@ def summary(watch):
 class Reply:
     text: str
     buttons: list | tuple = ()
+    edit_id: int | None = None
 
 
 class BetaBot:
@@ -144,6 +172,29 @@ class BetaBot:
         today = at.astimezone(IST).date().isoformat()
         return [day for day in entry["dates"] if day >= today]
 
+    def _entry(self, watch):
+        source = watch.get("source")
+        if not source:
+            return self.catalogue.get(watch.get("catalogue"))
+        # Reuse an operator-verified link if discovery saw only one platform.
+        # A title match by itself cannot establish that these are the same film.
+        available = source["providers"]
+        for known in self.catalogue.values():
+            if known["city"] != watch["city"] or exact(known["movie"]) != exact(watch["movie"]):
+                continue
+            shared = available.keys() & known["providers"].keys()
+            if shared and all(
+                str(available[name].get(field)) == str(known["providers"][name].get(field))
+                for name, field in (("district", "content_id"), ("bookmyshow", "event_group"))
+                if name in shared
+            ):
+                return {**source, "providers": {**known["providers"], **available}}
+        return source
+
+    def _effective_watch(self, watch):
+        entry = self._entry(watch)
+        return {**watch, "providers": sorted(entry["providers"])} if entry else watch
+
     def _state(self, watch, at):
         today = at.astimezone(IST).date().isoformat()
         future = {day for day in watch["dates"] if day >= today}
@@ -156,14 +207,13 @@ class BetaBot:
             not entry
             or (entry["movie"], entry["city"]) != (watch["movie"], watch["city"])
             or not future <= set(entry["dates"])
-            or not set(watch["providers"]) <= entry["providers"].keys()
         ):
             return "Paused · catalogue changed"
         return "Watching"
 
     def _watches(self, chat):
         return [
-            (row["id"], json.loads(row["preferences"]))
+            (row["id"], self._effective_watch(json.loads(row["preferences"])))
             for row in self.db.execute(
                 "SELECT id, preferences FROM beta_watches WHERE chat=? ORDER BY id", (chat,)
             )
@@ -180,7 +230,9 @@ class BetaBot:
         ):
             watch = json.loads(row["preferences"])
             if self._state(watch, at) == "Watching":
-                routes.setdefault(row["chat"], []).append((row["created"], watch))
+                routes.setdefault(row["chat"], []).append(
+                    (row["created"], self._effective_watch(watch))
+                )
         return routes
 
     def collections(self, routes, settings, at):
@@ -191,7 +243,7 @@ class BetaBot:
         groups, legacy = {}, {}
         for watches in routes.values():
             for _, watch in watches:
-                source = watch.get("source") or self.catalogue[watch["catalogue"]]
+                source = self._entry(watch)
                 key = (watch["city"], exact(watch["movie"]))
                 if not watch.get("source"):
                     legacy[key] = source
@@ -252,7 +304,7 @@ class BetaBot:
             return True
         if exact(watch["movie"]) != exact(offer["movie"]):
             return False
-        settings = source["providers"][offer["provider"]]
+        settings = self._entry(watch)["providers"][offer["provider"]]
         if offer["provider"] == "district":
             return offer["movie_id"] == str(settings["content_id"])
         return offer.get("booking_data", {}).get("event_group") == settings["event_group"]
@@ -271,6 +323,8 @@ class BetaBot:
         chat = str(chat_id)
         data = sender.get("data" if callback else "text", "")
         query = callback.get("id") if callback else None
+        clicked = message.get("message_id") if callback else None
+        edit_id = clicked if type(clicked) is int and clicked > 0 else None
         if not isinstance(data, str) or len(data) > 1500:
             return query, chat, None
         if not self._is_member(chat):
@@ -295,7 +349,9 @@ class BetaBot:
                 (update["update_id"], at.isoformat()),
             ).rowcount:
                 return query, chat, None
-            reply = self._handle(chat, data.strip(), bool(callback), at, username)
+            reply = self._handle(chat, data.strip(), bool(callback), at, username, edit_id)
+            if reply and edit_id:
+                reply.edit_id = edit_id
         return query, chat, reply
 
     def _is_member(self, chat):
@@ -305,7 +361,7 @@ class BetaBot:
             is not None
         )
 
-    def _handle(self, chat, text, callback, at, username):
+    def _handle(self, chat, text, callback, at, username, edit_id):
         command, _, arg = text.partition(" ")
         if not self._is_member(chat):
             self.db.execute("DELETE FROM beta_invites WHERE digest=?", (digest(arg),))
@@ -334,7 +390,10 @@ class BetaBot:
             "SELECT preferences FROM beta_drafts WHERE chat=?", (chat,)
         ).fetchone()
         if row:
-            return self._draft_action(chat, json.loads(row[0]), text, callback, at)
+            draft = json.loads(row[0])
+            if edit_id and text.partition(":")[0] == draft["nonce"]:
+                draft["edit_id"] = edit_id
+            return self._draft_action(chat, draft, text, callback, at)
         return Reply("Choose what you’d like to do.", MENU)
 
     def _expire_invites(self, at):
@@ -426,13 +485,14 @@ class BetaBot:
             (chat, json.dumps(draft)),
         )
         reply = self._form(draft, at)
+        reply.edit_id = draft.get("edit_id")
         if error:
             reply.text = f"{error}\n\n{reply.text}"
         return reply
 
     def _form(self, draft, at):
         field = draft["field"]
-        entry = draft.get("source") or self.catalogue.get(draft.get("catalogue"))
+        entry = self._entry(draft)
         nonce = draft["nonce"]
 
         def option(label, target):
@@ -462,46 +522,43 @@ class BetaBot:
                         option("Change city or movie", "city" if self.discovery else "catalogue"),
                         option("Dates", "dates"),
                     ],
-                    [option("Showtimes", "time_windows"), option("Platforms", "providers")],
+                    [option("Showtimes", "time_windows")],
                     [option(label, key) for key, label in FIELDS.items()],
                     [option("Save alert", "save"), *cancel[0]],
                 ],
             )
-        if field == "dates" or field == "providers":
-            page = draft.get("date_page", 0) if field == "dates" else 0
-            if field == "dates" and draft.get("source"):
-                choices = watch_days(entry, at.astimezone(IST).date())
-            else:
-                choices = self._days(entry, at) if field == "dates" else sorted(entry["providers"])
+        if field == "dates":
+            page = draft.get("date_page", 0)
+            choices = (
+                watch_days(entry, at.astimezone(IST).date())
+                if draft.get("source")
+                else self._days(entry, at)
+            )
             values = choices[page * MAX_DATES : (page + 1) * MAX_DATES]
-            labels = values if field == "dates" else [NAMES[p] for p in values]
             buttons = [
-                [option(("✓ " if value in draft[field] else "○ ") + label, f"toggle:{value}")]
-                for value, label in zip(values, labels, strict=True)
+                [option(("✓ " if value in draft[field] else "○ ") + value, f"toggle:{value}")]
+                for value in values
             ]
+            count = f"{len(draft['dates'])} selected"
             if not draft.get("source"):
                 return Reply(
-                    f"Choose {field}, then tap Done.",
+                    f"Choose dates, then tap Done. {count}.",
                     [*buttons, [option("Select all", "all")], *back],
                 )
-            nav = (
-                self._page_buttons(option, "date_page", page, len(choices), MAX_DATES)
-                if field == "dates"
-                else []
-            )
-            prompt = (
-                f"{draft['movie']} · Releases {entry['release']}\nChoose up to {MAX_DATES} show dates (IST), or type a date as YYYY-MM-DD."
-                if field == "dates"
-                else "Choose the booking platforms for this alert."
-            )
+            nav = self._page_buttons(option, "date_page", page, len(choices), MAX_DATES)
+            prompt = f"{draft['movie']} · Release date {entry['release']}\nChoose up to {MAX_DATES} show dates (IST), or type a date as YYYY-MM-DD.\n{count}."
             return Reply(prompt, [*buttons, *nav, *back])
         if field == "time_windows":
+            selected = {"-".join(pair) for pair in draft[field].get("*", [])}
             return Reply(
                 "Send times in IST, for example 18:00-22:00. Use commas for multiple ranges. "
                 "For date-specific times, start a line with a selected date, for example 2026-12-17 18:00-22:00. "
                 "A date-specific line overrides the default window. Dates without a window allow any time.",
                 [
-                    [option("Morning", "time:08:00-12:00"), option("Evening", "time:17:00-23:59")],
+                    [
+                        option(("✓ " if window in selected else "○ ") + label, f"time:{window}")
+                        for label, window in TIME_PRESETS.items()
+                    ],
                     [option("Any time", "any")],
                     *back,
                 ]
@@ -509,17 +566,37 @@ class BetaBot:
                 else [[option("Any time", "any")], *back],
             )
         options = self._options(entry, field)
+        visible = self._filter_indices(draft, field, options)
         page = draft.get("filter_page", 0)
         buttons = [
-            [option(("✓ " if value in draft[field] else "○ ") + value[:44], f"preset:{i}")]
-            for i, value in enumerate(options[page * 10 : (page + 1) * 10], start=page * 10)
+            [
+                option(
+                    ("✓ " if options[i] in draft[field] else "○ ") + options[i],
+                    f"preset:{field}:{i}",
+                )
+            ]
+            for i in visible[page * 10 : (page + 1) * 10]
         ]
+        nav = self._page_buttons(option, f"filter_page:{field}", page, len(visible), 10)
+        if field == "theatres" and draft.get("theatre_query"):
+            nav.append([option("Show all theatres", "all_theatres")])
+            prompt = (
+                "Choose the theatre you meant."
+                if visible
+                else "No theatres found. Enter the exact theatre name or show all theatres."
+            )
+            return Reply(
+                f"{prompt}\n{len(draft[field])} selected.",
+                [*buttons, *nav, [option("Any", "any")], *back],
+            )
         if draft.get("source"):
-            nav = self._page_buttons(option, "filter_page", page, len(options), 10)
             prompt = f"Choose {FIELDS[field].lower()} for this alert. You can also type an exact name as listed."
             if not options:
                 prompt = f"The provider hasn’t published {FIELDS[field].lower()} choices yet. Choose Any to continue."
-            return Reply(prompt, [*buttons, *nav, [option("Any", "any")], *back])
+            return Reply(
+                f"{prompt}\n{len(draft[field])} selected.",
+                [*buttons, *nav, [option("Any", "any")], *back],
+            )
         return Reply(
             f"Choose {FIELDS[field].lower()} below, type up to five exact names separated by commas, or choose Any.",
             [*buttons, [option("Any", "any")], *back],
@@ -532,6 +609,16 @@ class BetaBot:
         if entry.get("release"):
             return entry.get(field, [])
         return self._theatres(entry) if field == "theatres" else PRESETS.get(field, ())
+
+    def _filter_indices(self, draft, field, options):
+        query = draft.get("theatre_query") if field == "theatres" else None
+        return theatre_matches(query, options) if query else range(len(options))
+
+    def _option_index(self, field, value, options):
+        origin, _, index = value.partition(":")
+        if origin == field and index.isdecimal() and int(index) < len(options):
+            return int(index)
+        return None
 
     def _page_buttons(self, option, action, page, length, size):
         buttons = []
@@ -671,7 +758,8 @@ class BetaBot:
             previous = draft.get("source", {})
             city = draft["browse_city"]
             source = {
-                **{key: result[key] for key in ("title", "release", "local", "providers")},
+                **{key: result[key] for key in ("title", "release", "local")},
+                "providers": dict(result["providers"]),
                 **{key: result.get(key, []) for key in FIELDS},
                 "coordinates": draft.get("coordinates"),
                 "city": city,
@@ -698,16 +786,12 @@ class BetaBot:
             if not same:
                 draft.update(
                     dates=[],
-                    providers=sorted(source["providers"]),
                     time_windows={},
                     languages=[],
                     formats=[],
                     theatres=[],
                 )
-            else:
-                draft["providers"] = [
-                    p for p in draft["providers"] if p in source["providers"]
-                ] or sorted(source["providers"])
+            draft.pop("theatre_query", None)
         return self._draft_reply(chat, draft, at)
 
     def _select_movie(self, chat, draft, movie, at):
@@ -789,41 +873,36 @@ class BetaBot:
         days = watch_days(entry, at.astimezone(IST).date())
 
         def advance():
-            if field in ("dates", "providers") and not draft[field]:
-                raise ValueError(f"Choose at least one of the listed {field}.")
+            if field == "dates" and not draft[field]:
+                raise ValueError("Choose at least one of the listed dates.")
             draft.update(field=STEPS[STEPS.index(field) + 1], filter_page=0)
 
         if callback and name in STEPS:
             draft.update(field=name, filter_page=0, date_page=0)
+            draft.pop("theatre_query", None)
         elif callback and name == "back":
             draft.update(
                 field=STEPS[STEPS.index(field) - 1] if field != "dates" else "movies", filter_page=0
             )
         elif callback and name == "advance" and field != "home":
             advance()
-        elif callback and name in ("date_page", "filter_page") and value.isdecimal():
-            limit, size = (
-                (len(days), MAX_DATES)
-                if field == "dates"
-                else (len(self._options(entry, field)), 10)
-            )
-            if int(value) * size < limit:
+        elif callback and name == "date_page" and field == "dates" and value.isdecimal():
+            if int(value) * MAX_DATES < len(days):
                 draft[name] = int(value)
-        elif field in ("dates", "providers", *FIELDS) and (
-            not callback or name in ("toggle", "preset", "any")
-        ):
-            options = (
-                days
-                if field == "dates"
-                else list(entry["providers"])
-                if field == "providers"
-                else self._options(entry, field)
-            )
+        elif callback and name == "filter_page" and field in FIELDS:
+            pages = self._filter_indices(draft, field, self._options(entry, field))[::10]
+            if (page := self._option_index(field, value, pages)) is not None:
+                draft[name] = page
+        elif field == "theatres" and (not callback or name == "all_theatres"):
+            if not callback and len(text) > 200:
+                raise ValueError("Enter the exact theatre name as listed.")
+            draft.update(theatre_query="" if callback else text, filter_page=0)
+        elif field in ("dates", *FIELDS) and (not callback or name in ("toggle", "preset", "any")):
+            options = days if field == "dates" else self._options(entry, field)
             limit = MAX_DATES if field == "dates" else 5
             selected = set(draft[field])
             if not callback:
-                # Theatre labels themselves often contain commas.
-                parts = [text] if field == "theatres" else text.split(",")
+                parts = text.split(",")
                 options_by_name = {exact(item): item for item in options}
                 if any(exact(part) not in options_by_name for part in parts):
                     raise ValueError("Use an exact name or date shown in the list.")
@@ -834,13 +913,9 @@ class BetaBot:
                 return
             elif name == "toggle" and value in options:
                 selected ^= {value}
-            elif (
-                name == "preset"
-                and field in FIELDS
-                and value.isdecimal()
-                and int(value) < len(options)
-            ):
-                selected ^= {options[int(value)]}
+            elif name == "preset" and field in FIELDS:
+                if (index := self._option_index(field, value, options)) is not None:
+                    selected ^= {options[index]}
             if len(selected) > limit:
                 raise ValueError(f"Choose up to {limit} values.")
             draft[field] = sorted(selected)
@@ -848,13 +923,27 @@ class BetaBot:
                 draft["time_windows"] = {
                     k: v for k, v in draft["time_windows"].items() if k == "*" or k in selected
                 }
-        elif field == "time_windows" and (not callback or name in ("any", "time")):
-            draft[field] = (
-                {} if name == "any" else parse_windows(value if callback else text, draft["dates"])
-            )
-            advance()
+        elif field == "time_windows":
+            if not callback:
+                draft[field] = parse_windows(text, draft["dates"])
+            elif name == "any":
+                draft[field] = {}
+                advance()
+            elif name == "time" and value in TIME_PRESETS.values():
+                current = {tuple(pair) for pair in draft[field].get("*", [])}
+                current ^= {tuple(value.split("-"))}
+                if len(current) > 3:
+                    raise ValueError("Choose up to three time windows per date.")
+                if current:
+                    draft[field]["*"] = [list(pair) for pair in sorted(current)]
+                else:
+                    draft[field].pop("*", None)
 
     def _draft_action(self, chat, draft, text, callback, at):
+        if draft["field"] == "providers":
+            draft["field"] = (
+                "home"  # Resume drafts made before provider selection became automatic.
+            )
         field = draft["field"]
         entry = self.catalogue.get(draft.get("catalogue"))
         if self.discovery and (
@@ -892,7 +981,6 @@ class BetaBot:
                         movie=selected["movie"],
                         city=selected["city"],
                         dates=days,
-                        providers=sorted(selected["providers"]),
                         time_windows={},
                         languages=[],
                         formats=[],
@@ -900,27 +988,30 @@ class BetaBot:
                     )
                 draft["field"] = "home"
             elif name == "catalogue" or (
-                entry and name in ("home", "dates", "providers", "time_windows", *FIELDS)
+                entry and name in ("home", "dates", "time_windows", *FIELDS)
             ):
                 draft["field"] = name
+                draft.update(filter_page=0, date_page=0)
+                draft.pop("theatre_query", None)
             elif name == "save" and field == "home" and entry:
                 return self._save(chat, draft, at)
-            elif entry and field in ("dates", "providers") and name in ("toggle", "all"):
-                options = self._days(entry, at) if field == "dates" else sorted(entry["providers"])
+            elif entry and field == "dates" and name in ("toggle", "all"):
+                options = self._days(entry, at)
                 if name == "all":
                     draft[field] = options
                 elif value in options:
                     draft[field] = sorted(set(draft[field]) ^ {value})
-                if field == "dates":
-                    draft["time_windows"] = {
-                        day: ranges
-                        for day, ranges in draft["time_windows"].items()
-                        if day == "*" or day in draft["dates"]
-                    }
-            elif entry and field in FIELDS and name == "preset" and value.isdecimal():
-                options = self._theatres(entry) if field == "theatres" else PRESETS[field]
-                if len(value) == 1 and int(value) < len(options):
-                    selected = sorted(set(draft[field]) ^ {options[int(value)]})
+                draft["time_windows"] = {
+                    day: ranges
+                    for day, ranges in draft["time_windows"].items()
+                    if day == "*" or day in draft["dates"]
+                }
+            elif entry and field == "theatres" and name == "all_theatres":
+                draft.update(theatre_query="", filter_page=0)
+            elif entry and field in FIELDS and name == "preset":
+                options = self._options(entry, field)
+                if (index := self._option_index(field, value, options)) is not None:
+                    selected = sorted(set(draft[field]) ^ {options[index]})
                     if len(selected) > 5:
                         return self._draft_reply(chat, draft, at, "Choose up to five values.")
                     draft[field] = selected
@@ -929,6 +1020,11 @@ class BetaBot:
                 draft["field"] = "home"
         elif entry and (field in FIELDS or field == "time_windows"):
             try:
+                if field == "theatres":
+                    if len(text) > 200:
+                        raise ValueError("Enter the exact theatre name as listed.")
+                    draft.update(theatre_query=text, filter_page=0)
+                    return self._draft_reply(chat, draft, at)
                 if field == "time_windows":
                     draft[field] = parse_windows(text, draft["dates"])
                 else:
@@ -945,19 +1041,24 @@ class BetaBot:
         return self._draft_reply(chat, draft, at)
 
     def _save(self, chat, draft, at):
-        if not draft["dates"] or not draft["providers"]:
-            return self._draft_reply(chat, draft, at, "Select at least one date and platform.")
+        if not draft["dates"]:
+            return self._draft_reply(chat, draft, at, "Select at least one date.")
+        entry = self._entry(draft)
+        if not entry or not entry["providers"]:
+            return self._draft_reply(
+                chat, draft, at, "This movie has no verified provider listing for this city."
+            )
         keys = {
             "catalogue",
             "movie",
             "city",
             "dates",
-            "providers",
             "time_windows",
             *FIELDS,
             "source",
         }
         watch = {k: v for k, v in draft.items() if k in keys}
+        watch["providers"] = sorted(entry["providers"])
         if draft.get("source"):
             today = at.astimezone(IST).date()
             error = release_error(draft["source"], today)
@@ -969,9 +1070,7 @@ class BetaBot:
                 return self._draft_reply(chat, draft, at, error)
             watch.pop("catalogue", None)
         if self._state(watch, at) != "Watching":
-            return self._draft_reply(
-                chat, draft, at, "Review the dates, platforms and catalogue selection."
-            )
+            return self._draft_reply(chat, draft, at, "Review the dates and movie selection.")
         existing = dict(self._watches(chat))
         watch_id = draft["id"]
         if watch_id is not None and watch_id not in existing:
@@ -1021,7 +1120,7 @@ class BetaBot:
         today = at.astimezone(IST).date().isoformat()
         for watches in routes.values():
             for _, watch in watches:
-                source = watch.get("source") or self.catalogue[watch["catalogue"]]
+                source = self._entry(watch)
                 key = (watch["city"], exact(watch["movie"]))
                 days, identities = keys.setdefault(key, (set(), {}))
                 days.update(day for day in watch["dates"] if day >= today)

@@ -8,7 +8,7 @@ from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from movie_monitor.beta import MAX_GUESTS, BetaBot, catalogue_app, parse_windows
+from movie_monitor.beta import MAX_GUESTS, BetaBot, Reply, catalogue_app, parse_windows
 from movie_monitor.beta_polling import BetaPoller
 from movie_monitor.cli import main
 from movie_monitor.config import generation, validate_app
@@ -32,9 +32,15 @@ class BetaTests(unittest.TestCase):
         self.bot = BetaBot(self.state.db, "1", self.app)
         self.update_id = 0
 
-    def update(self, data, chat, *, callback=False, at=AT, chat_type="private", author=None):
+    def update(
+        self, data, chat, *, callback=False, at=AT, chat_type="private", author=None, message_id=42
+    ):
         self.update_id += 1
-        message = {"chat": {"id": chat, "type": chat_type}, "from": {"id": author or chat}}
+        message = {
+            "chat": {"id": chat, "type": chat_type},
+            "from": {"id": author or chat},
+            "message_id": message_id,
+        }
         if callback:
             content = {
                 "callback_query": {
@@ -105,9 +111,7 @@ class BetaTests(unittest.TestCase):
         )
         theatres = self.press(theatres, theatre, 2)
         draft = self.press(theatres, "Done", 2)
-        providers = self.press(draft, "Platforms", 2)
-        providers = self.press(providers, "✓ District", 2)
-        draft = self.press(providers, "Done", 2)
+        self.assertNotIn("Platforms", str(draft.buttons))
         self.assertIn("saved", self.press(draft, "Save alert", 2).text)
         listing = self.update("/watches", 2)
         for text in (
@@ -116,10 +120,10 @@ class BetaTests(unittest.TestCase):
             "IMAX",
             "Cinepolis",
             "18:00–20:00",
-            "Platforms: BookMyShow",
         ):
             self.assertIn(text, listing.text)
         self.assertIn("no saved alerts", self.update("/watches", 3).text)
+        self.assertEqual(self.bot.routes(AT)["2"][0][1]["providers"], ["bookmyshow", "district"])
         self.assertIn("no longer available", self.update("confirm:1", 3, callback=True).text)
         self.assertIsNone(self.update("confirm:1", 2, callback=True, chat_type="group"))
         self.assertIsNone(self.update("confirm:1", 2, callback=True, author=3))
@@ -298,7 +302,7 @@ class BetaBoundaryTests(unittest.TestCase):
         self.assertEqual(opts["sender"].token, "999:beta")
         self.assertFalse(opts["targets"])
 
-    def test_poller_acknowledges_only_after_handling_and_sends_inline_buttons(self):
+    def test_poller_acknowledges_only_after_handling_and_edits_inline_buttons(self):
         update = {"update_id": 12, "callback_query": {"id": "button"}}
         replies = [
             {"ok": True, "result": {"username": "movie_watch_testbot"}},
@@ -314,7 +318,7 @@ class BetaBoundaryTests(unittest.TestCase):
             bot.handle.return_value = (
                 "button",
                 "2",
-                Mock(text="My alerts", buttons=[[("New alert", "new")]]),
+                Reply("My alerts", [[("New alert", "new")]], edit_id=8),
             )
             poller = BetaPoller(Telegram("123:test", url), bot, stop, wake)
             poller.start()
@@ -329,9 +333,11 @@ class BetaBoundaryTests(unittest.TestCase):
                 calls = [request["path"].split("/")[-1] for request in requests[:5]]
                 self.assertEqual(
                     calls,
-                    ["getMe", "getUpdates", "answerCallbackQuery", "sendMessage", "getUpdates"],
+                    ["getMe", "getUpdates", "answerCallbackQuery", "editMessageText", "getUpdates"],
                 )
                 self.assertEqual(requests[4]["payload"]["offset"], 13)
+                self.assertEqual(requests[3]["payload"]["message_id"], 8)
+                self.assertEqual(requests[3]["payload"]["chat_id"], "2")
                 keyboard = requests[3]["payload"]["reply_markup"]["inline_keyboard"]
                 self.assertEqual(keyboard[0][0]["callback_data"], "new")
             finally:
@@ -361,3 +367,18 @@ class BetaBoundaryTests(unittest.TestCase):
             save_settings(env, "2:beta", "7", beta=True)
             self.assertIn("TELEGRAM_BOT_TOKEN=1:personal", env.read_text())
             self.assertIn("TELEGRAM_BETA_ADMIN_CHAT_ID=7", env.read_text())
+
+    def test_unchanged_inline_edit_does_not_send_a_duplicate_message(self):
+        rejected = {
+            "ok": False,
+            "error_code": 400,
+            "description": "Bad Request: message is not modified",
+        }
+        with telegram_server([rejected]) as (url, requests):
+            poller = BetaPoller(
+                Telegram("123:test", url), Mock(), threading.Event(), threading.Event()
+            )
+            poller._reply(None, "2", Reply("Same menu", edit_id=8))
+        self.assertEqual(
+            [request["path"].split("/")[-1] for request in requests], ["editMessageText"]
+        )

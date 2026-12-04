@@ -27,12 +27,19 @@ def destinations() -> list[str]:
 
 class DeliveryError(RuntimeError):
     def __init__(
-        self, message: str, permanent=False, retry_after: int | None = None, ambiguous=False
+        self,
+        message: str,
+        permanent=False,
+        retry_after: int | None = None,
+        ambiguous=False,
+        *,
+        code=None,
     ):
         super().__init__(message)
         self.permanent = permanent
         self.retry_after = retry_after
         self.ambiguous = ambiguous
+        self.code = code
 
 
 class Telegram:
@@ -49,7 +56,7 @@ class Telegram:
             )
         self.api_root = api_root
 
-    def send(self, target: str, text: str, *, buttons=()) -> str:
+    def _message(self, target, text, buttons):
         payload = {"chat_id": target, "text": text, "link_preview_options": {"is_disabled": True}}
         if buttons:
             payload["reply_markup"] = {
@@ -58,12 +65,20 @@ class Telegram:
                     for row in buttons
                 ]
             }
-        result = self.call("sendMessage", payload)
+        return payload
+
+    def send(self, target: str, text: str, *, buttons=()) -> str:
+        result = self.call("sendMessage", self._message(target, text, buttons))
         if not isinstance(result, dict) or type(result.get("message_id")) is not int:
             raise DeliveryError(
                 "Telegram returned an invalid delivery acknowledgement", ambiguous=True
             )
         return str(result["message_id"])
+
+    def edit(self, target: str, message_id: int, text: str, *, buttons=()):
+        payload = self._message(target, text, buttons)
+        payload["message_id"] = message_id
+        self.call("editMessageText", payload, timeout=10)
 
     def call(self, method: str, payload: dict, *, timeout=20):
         body = json.dumps(payload).encode()
@@ -81,10 +96,17 @@ class Telegram:
                 data = json.loads(response.read())
             if not data.get("ok"):
                 code = data.get("error_code")
+                if (
+                    method == "editMessageText"
+                    and code == 400
+                    and "message is not modified" in str(data.get("description", "")).lower()
+                ):
+                    return True
                 raise DeliveryError(
                     f"Telegram rejected delivery (code {code})",
                     code in (400, 401, 403),
                     data.get("parameters", {}).get("retry_after"),
+                    code=code,
                 )
             return data["result"]
         except DeliveryError:
