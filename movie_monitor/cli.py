@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 
 from .logging_config import configure_logging
@@ -19,7 +20,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Movie alerts: 1-5 JSON watches, silent startup baseline, persistent cross-platform deduplication."
     )
-    parser.add_argument("--config", default="config.json")
+    parser.add_argument(
+        "--config", help="JSON preferences (default: config.json or config.beta.json)"
+    )
     parser.add_argument(
         "--db", help="SQLite state file; notification and dry-run defaults are separate"
     )
@@ -32,6 +35,7 @@ def main(argv=None):
         "--cycles", type=int, default=0, help="Bound a diagnostic loop; zero means indefinitely"
     )
     parser.add_argument("--notify", action="store_true", help="Enable real Telegram alerts")
+    parser.add_argument("--beta", action="store_true", help="Run the invite-only Telegram beta")
     parser.add_argument(
         "--validate",
         action="store_true",
@@ -49,7 +53,9 @@ def main(argv=None):
     configure_logging(args.log_level)
     if args.cycles < 0:
         parser.error("cycles cannot be negative")
-    db = args.db or ("data/watch/state.sqlite3" if args.notify else "data/dry-run/state.sqlite3")
+    default_db = "data/watch/state.sqlite3" if args.notify else "data/dry-run/state.sqlite3"
+    db = args.db or ("data/beta/state.sqlite3" if args.beta else default_db)
+    config = args.config or ("config.beta.json" if args.beta else "config.json")
     if args.status:
         report = Path(db).parent / "latest.json"
         if not report.exists():
@@ -87,13 +93,32 @@ def main(argv=None):
         print(json.dumps(summary, indent=2, ensure_ascii=False))
         return 0
     try:
-        app = load_app(args.config)
+        app = load_app(config)
+        if args.beta:
+            from .beta import catalogue_app
+
+            app = catalogue_app(app)
         if args.validate:
-            print(f"Valid configuration: {len(app['watches'])} watches")
+            label = "beta catalogue entries" if args.beta else "watches"
+            print(f"Valid configuration: {len(app['watches'])} {label}")
             return 0
+        if args.beta and (not args.notify or not args.loop or args.cycles):
+            parser.error("Run the beta with --beta --loop --notify")
         load_env()
         sender, targets = None, []
-        if args.notify:
+        beta_options = {}
+        if args.beta:
+            admin = os.environ.get("TELEGRAM_BETA_ADMIN_CHAT_ID", "")
+            if not re.fullmatch(r"[1-9]\d{0,18}", admin):
+                raise ValueError(
+                    "Set TELEGRAM_BETA_ADMIN_CHAT_ID to your private numeric Telegram ID"
+                )
+            token = os.environ.get("TELEGRAM_BETA_BOT_TOKEN", "")
+            if not token or token == os.environ.get("TELEGRAM_BOT_TOKEN"):
+                raise ValueError("Set TELEGRAM_BETA_BOT_TOKEN to a separate bot's token")
+            sender = Telegram(token)
+            beta_options["beta_admin"] = admin
+        elif args.notify:
             targets = destinations()
             if not targets:
                 raise ValueError("Set TELEGRAM_CHAT_IDS in .env before using --notify")
@@ -101,7 +126,13 @@ def main(argv=None):
         lock = SingleInstance(str(Path(db).resolve()) + ".lock")
         try:
             report = run(
-                args.config, db, loop=args.loop, cycles=args.cycles, sender=sender, targets=targets
+                config,
+                db,
+                loop=args.loop,
+                cycles=args.cycles,
+                sender=sender,
+                targets=targets,
+                **beta_options,
             )
         finally:
             lock.close()

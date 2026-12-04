@@ -7,9 +7,12 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from queue import Empty, Queue
 
+from .beta import BetaBot, catalogue_app
+from .beta_polling import BetaPoller
 from .bms import Catalogue, CinemaCollector
 from .config import generation, load_app
 from .core import IST, Observation, now, resolve_date
@@ -63,9 +66,19 @@ def run(
     sender: NotificationSender | None = None,
     targets=(),
     report_path=None,
+    beta_admin=None,
 ):
-    app = load_app(config_path)
-    state = State(db_path)
+    if beta_admin is not None and (sender is None or not loop or cycles or targets):
+        raise ValueError(
+            "Beta mode needs a Telegram sender and an unbounded loop with private subscriptions"
+        )
+
+    def load_configuration():
+        loaded = load_app(config_path)
+        return catalogue_app(loaded) if beta_admin is not None else loaded
+
+    app = load_configuration()
+    state = State(db_path, beta=beta_admin is not None)
     root = Path(db_path).parent
     catalogue = Catalogue(
         str(root / "catalogue"), app["catalogue_refresh_seconds"], app["max_backoff_seconds"]
@@ -92,6 +105,8 @@ def run(
     report_due = 0
     report_path = Path(report_path) if report_path else root / "latest.json"
     readiness = ReadinessGate(app, wake=wake) if sender else None
+    beta = BetaBot(state.db, beta_admin, app) if beta_admin is not None else None
+    poller = BetaPoller(sender, beta, stop, wake) if beta else None
 
     def emit(job, batch, obs):
         events.put((job, batch, obs))
@@ -198,6 +213,8 @@ def run(
 
     try:
         sync_jobs()
+        if poller:
+            poller.start()
         logger.info(
             "Loaded %s movie watches; telegram=%s; existing listings are silently baselined",
             len(app["watches"]),
@@ -211,8 +228,10 @@ def run(
                     stat = Path(config_path).stat()
                     signature = (stat.st_mtime_ns, stat.st_size)
                     if signature != config_signature:
-                        updated = load_app(config_path)
+                        updated = load_configuration()
                         app = updated
+                        if beta:
+                            beta.set_catalogue(app)
                         if readiness:
                             readiness.app = app
                             readiness.prober.timeout = app["readiness_timeout_seconds"]
@@ -233,6 +252,8 @@ def run(
                             "Invalid preference configuration; notifications paused: %s", error
                         )
                     config_error = error
+            if poller:
+                poller.process_one()
             for job_key, job in list(jobs.items()):
                 drain()
                 if job.future and job.future.done():
@@ -315,16 +336,18 @@ def run(
                     job.collector.close()
                     retired.remove(job)
             active = {job.key for job in jobs.values()}
+            routes = beta.routes(now()) if beta else None
             delivery = (
                 deliver(
                     state,
                     sender,
                     active,
-                    targets,
+                    routes.keys() if beta else targets,
                     app,
                     readiness=readiness,
                     last_sent=last_sent,
                     stop=stop,
+                    eligible=partial(beta.eligible, routes) if beta else None,
                 )
                 if sender and not config_error
                 else None
@@ -375,6 +398,8 @@ def run(
             wake.clear()
     finally:
         stop.set()
+        if poller:
+            poller.close()
         executor.shutdown(wait=True, cancel_futures=True)
         if readiness:
             readiness.close()

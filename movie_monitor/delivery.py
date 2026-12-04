@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import time
 from datetime import datetime, timedelta
+from functools import partial
 
 from .config import generation
 from .core import IST, now
@@ -85,6 +86,7 @@ def deliver(
     at=None,
     last_sent=None,
     stop=None,
+    eligible=None,
 ):
     at = at or now()
     if stop is not None and stop.is_set():
@@ -92,7 +94,7 @@ def deliver(
     started = time.monotonic()
     # A successful map read never waits for an aggregation window or another
     # platform. The persistent performance/group key still suppresses late copies.
-    state.prepare(active, targets, app["freshness_seconds"], 0, at)
+    state.prepare(active, targets, app["freshness_seconds"], 0, at, eligible=eligible)
     bms_active = {
         generation(w)
         for w in app["watches"]
@@ -107,12 +109,20 @@ def deliver(
         bms_active=bms_active,
         aliases=aliases,
     )
+    if eligible is not None:
+        rows = [
+            {**row, "offer_filter": partial(eligible, row["target"], row)}
+            for row in rows
+            if row["target"] in targets and eligible(row["target"], row, row["offers"], at)
+        ]
     rows = readiness.check(rows, state, at)
     counts = {"sent": 0, "failed": 0, "unknown": 0}
     last_sent = last_sent if last_sent is not None else {}
     for row in rows:
         if stop is not None and stop.is_set():
             break
+        if eligible is not None and any(counts.values()):
+            break  # Process queued Telegram commands between beta delivery attempts.
         if row["target"] not in targets:
             continue
         # A negative acknowledgement (e.g. 429) stops this destination for this
@@ -121,6 +131,8 @@ def deliver(
             continue
         delay = 1.1 - (time.monotonic() - last_sent.get(row["target"], -10))
         if delay > 0:
+            if eligible is not None:
+                continue
             if stop is not None:
                 stop.wait(delay)
             else:

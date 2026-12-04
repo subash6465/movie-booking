@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
 import getpass
 import json
 import os
 import re
+import secrets
 import tempfile
 import urllib.error
 import urllib.request
@@ -53,10 +55,14 @@ def groups_from_updates(updates):
     return groups
 
 
-def save_settings(path, token, group_id):
+def save_settings(path, token, chat_id, *, beta=False):
     path = Path(path)
     lines = path.read_text(encoding="utf-8-sig").splitlines() if path.exists() else []
-    keys = {"TELEGRAM_BOT_TOKEN": token, "TELEGRAM_CHAT_IDS": str(group_id)}
+    keys = (
+        {"TELEGRAM_BETA_BOT_TOKEN": token, "TELEGRAM_BETA_ADMIN_CHAT_ID": str(chat_id)}
+        if beta
+        else {"TELEGRAM_BOT_TOKEN": token, "TELEGRAM_CHAT_IDS": str(chat_id)}
+    )
     kept = [line for line in lines if line.split("=", 1)[0].strip() not in keys]
     content = "\n".join([*kept, *(f"{key}={value}" for key, value in keys.items())]) + "\n"
     fd, temporary = tempfile.mkstemp(prefix=".telegram-setup-", dir=path.parent)
@@ -76,7 +82,26 @@ def clean_title(value):
     return "".join(c for c in str(value) if ord(c) >= 32)[:100]
 
 
-def main():
+def private_setup_chat(updates, challenge):
+    for update in updates:
+        message = update.get("message", {})
+        chat = message.get("chat", {})
+        chat_id = chat.get("id")
+        if (
+            chat.get("type") == "private"
+            and type(chat_id) is int
+            and chat_id > 0
+            and message.get("from", {}).get("id") == chat_id
+            and message.get("text") == challenge
+        ):
+            return str(chat_id)
+    return None
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Configure Telegram for Movie Booking Watch")
+    parser.add_argument("--beta", action="store_true", help="Set up a separate invite-only bot")
+    args = parser.parse_args(argv)
     print("Telegram setup — enter your bot token here, not in chat or a shell command.")
     token = getpass.getpass("Paste BotFather token (hidden), then press Enter: ").strip()
     if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token):
@@ -90,6 +115,22 @@ def main():
         raise SetupError(
             "This bot already has a webhook configured. Use a new dedicated bot; this helper will not change another integration."
         )
+    path = Path(__file__).resolve().parents[1] / ".env"
+    if args.beta:
+        challenge = "setup-" + secrets.token_urlsafe(12)
+        print(f"Open a private chat with @{username}, tap Start, then send exactly this message:")
+        print(challenge)
+        while True:
+            input("After sending that message, press Enter here: ")
+            updates = call(token, "getUpdates", timeout=0, limit=100, allowed_updates=["message"])
+            admin = private_setup_chat(updates, challenge)
+            if admin:
+                save_settings(path, token, admin, beta=True)
+                print(
+                    f"Beta settings saved privately in {path}. The beta service has not been started."
+                )
+                return
+            print("No matching private message found. Check the bot username and setup message.")
     print(f"Add @{username} to your group, then send /setup@{username} IN THE GROUP.")
     while True:
         input("After sending that group command, press Enter here: ")
@@ -136,7 +177,6 @@ def main():
             link_preview_options={"is_disabled": True},
         )
         print("Test message sent. Check your Telegram group.")
-    path = Path(__file__).resolve().parents[1] / ".env"
     save_settings(path, token, group_id)
     print(f"Settings saved privately in {path}. Token not displayed.")
     print("The movie monitor has NOT been started. Start the service only when ready.")

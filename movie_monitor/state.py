@@ -23,17 +23,29 @@ from .identity import (
 
 
 class State:
-    def __init__(self, path, *, test_mode=False):
+    def __init__(self, path, *, test_mode=False, beta=False):
         self.test_mode = test_mode
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, timeout=20)
         self.db.row_factory = sqlite3.Row
+        # Beta and personal receipts must never share a database, even if a custom
+        # path accidentally points at the other service's state.
+        beta_id = 0x4D574254
+        app_id = self.db.execute("PRAGMA application_id").fetchone()[0]
+        initialized = self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_scopes'"
+        ).fetchone()
+        if (beta and app_id != beta_id and initialized) or (not beta and app_id == beta_id):
+            self.db.close()
+            raise ValueError("Personal and beta monitors need separate state databases")
         self.db.execute("PRAGMA journal_mode=WAL")
         if self.db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
             raise RuntimeError(
                 "SQLite integrity check failed; refusing to discard deduplication history"
             )
+        if beta and app_id != beta_id:
+            self.db.execute(f"PRAGMA application_id={beta_id}")
         self.db.executescript("""
           CREATE TABLE IF NOT EXISTS v2_scopes(
             watch TEXT, scope TEXT, initialized INTEGER NOT NULL DEFAULT 0,
@@ -458,7 +470,7 @@ class State:
                 result[provider]["details"] = {}
         return list(result.values())
 
-    def prepare(self, active, targets, freshness, aggregation, at=None):
+    def prepare(self, active, targets, freshness, aggregation, at=None, *, eligible=None):
         at = (at or now()).astimezone(UTC)
         targets = tuple(sorted(set(targets)))
         if not targets:
@@ -479,8 +491,13 @@ class State:
                     < aggregation
                 ):
                     continue
-                if self.fresh_offers(perf["key"], active, freshness, at):
+                offers = self.fresh_offers(
+                    perf["key"], active, freshness, at, all_offers=eligible is not None
+                )
+                if offers:
                     for target in targets:
+                        if eligible is not None and not eligible(target, perf, offers, at):
+                            continue
                         self.db.execute(
                             "INSERT OR IGNORE INTO v2_deliveries(performance,target,state,created_at,next_attempt) VALUES(?,?,'PENDING',?,?)",
                             (perf["key"], target, at.isoformat(), at.isoformat()),
@@ -490,7 +507,7 @@ class State:
         at = (at or now()).astimezone(UTC)
         result = []
         rows = self.db.execute(
-            "SELECT d.*,p.movie,p.city,p.theatre_name,p.starts_at,p.first_available,p.baseline,p.retired FROM v2_deliveries d JOIN v2_performances p ON p.key=d.performance WHERE d.state='PENDING' AND d.next_attempt<=? ORDER BY d.id",
+            "SELECT d.*,p.movie,p.city,p.theatre_name,p.starts_at,p.first_seen,p.first_available,p.baseline,p.retired FROM v2_deliveries d JOIN v2_performances p ON p.key=d.performance WHERE d.state='PENDING' AND d.next_attempt<=? ORDER BY d.id",
             (at.isoformat(),),
         ).fetchall()
         for row in rows:

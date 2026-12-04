@@ -1,0 +1,522 @@
+"""Invite-only Telegram subscriptions, stored with the beta monitor's state."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import secrets
+from dataclasses import dataclass
+from datetime import UTC, timedelta
+
+from .config import normalized
+from .core import IST, Show, clock_minutes
+from .delivery import NAMES
+from .identity import preference_matches
+
+MAX_GUESTS = 5
+MAX_WATCHES = 2
+MAX_CATALOGUE = 2
+MAX_DATES = 7
+FIELDS = {"languages": "Language", "formats": "Format", "theatres": "Theatre"}
+PRESETS = {
+    "languages": ("English", "Tamil", "Hindi", "Telugu", "Malayalam", "Kannada"),
+    "formats": ("IMAX", "Standard", "2D", "3D", "EPIQ", "4DX", "Dolby Cinema"),
+}
+MENU = [[("New alert", "new"), ("My alerts", "watches")]]
+
+
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def catalogue_app(app):
+    """Collect each verified movie/city/date once, regardless of user filters."""
+    watches = [watch for watch in app["watches"] if watch.get("enabled", True)]
+    if not 1 <= len(watches) <= MAX_CATALOGUE:
+        raise ValueError(f"Beta catalogue needs 1–{MAX_CATALOGUE} enabled movie/city entries")
+    if len({(normalized(w["movie"]), w["city"]) for w in watches}) != len(watches):
+        raise ValueError("Use one beta catalogue entry per movie and city")
+    for watch in watches:
+        if len(watch["dates"]) > MAX_DATES or any(
+            not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) for day in watch["dates"]
+        ):
+            raise ValueError(f"Beta catalogue entries need 1–{MAX_DATES} explicit dates")
+    return {
+        **app,
+        "watches": [
+            {**watch, "languages": [], "formats": [], "theatres": [], "time_windows": {}}
+            for watch in watches
+        ],
+    }
+
+
+def parse_windows(text, dates):
+    windows = {}
+    for line in filter(None, (line.strip() for line in text.splitlines())):
+        if re.match(r"^(?:\*|\d{4}-\d{2}-\d{2})\s", line):
+            day, choices = line.split(maxsplit=1)
+        else:
+            day, choices = "*", line
+        if day != "*" and day not in dates:
+            raise ValueError("Use a date you selected, or use * for all selected dates.")
+        for choice in choices.split(","):
+            pair = [value.strip() for value in choice.split("-")]
+            if len(pair) != 2 or clock_minutes(pair[0]) > clock_minutes(pair[1]):
+                raise ValueError("Use HH:MM-HH:MM in IST. Split overnight times across dates.")
+            windows.setdefault(day, []).append(pair)
+    if not windows or any(len(ranges) > 3 for ranges in windows.values()):
+        raise ValueError("Enter up to three time windows per date or choose Any.")
+    return windows
+
+
+def summary(watch):
+    windows = watch["time_windows"]
+    times = "; ".join(
+        f"{'All dates' if day == '*' else day} " + ", ".join("–".join(pair) for pair in ranges)
+        for day, ranges in sorted(windows.items())
+    )
+    return "\n".join(
+        [
+            f"{watch['movie']} · {watch['city'].title()}",
+            "Dates: " + (", ".join(watch["dates"]) or "Choose dates"),
+            "Showtimes (IST): " + (times or "Any"),
+            *(
+                f"{label}: " + (values if len(values) <= 250 else values[:247] + "…")
+                for field, label in FIELDS.items()
+                if (values := ", ".join(watch[field]) or "Any")
+            ),
+            "Platforms: " + (", ".join(NAMES[p] for p in watch["providers"]) or "Choose platforms"),
+        ]
+    )
+
+
+@dataclass
+class Reply:
+    text: str
+    buttons: list | tuple = ()
+
+
+class BetaBot:
+    def __init__(self, db, admin, app):
+        self.db = db
+        self.admin = admin
+        self.set_catalogue(app)
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS beta_members (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT UNIQUE NOT NULL);
+            CREATE TABLE IF NOT EXISTS beta_invites (
+                digest TEXT PRIMARY KEY, expires TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS beta_watches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT NOT NULL,
+                created TEXT NOT NULL, preferences TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS beta_watch_chat ON beta_watches(chat);
+            CREATE TABLE IF NOT EXISTS beta_drafts (
+                chat TEXT PRIMARY KEY, preferences TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS beta_updates (
+                id INTEGER PRIMARY KEY, seen TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS beta_updates_seen ON beta_updates(seen);
+        """)
+
+    def set_catalogue(self, app):
+        self.catalogue = {digest(w["id"])[:16]: w for w in app["watches"]}
+        self.aliases = app["theatre_aliases"]
+
+    def _days(self, entry, at):
+        today = at.astimezone(IST).date().isoformat()
+        return [day for day in entry["dates"] if day >= today]
+
+    def _state(self, watch, at):
+        today = at.astimezone(IST).date().isoformat()
+        future = {day for day in watch["dates"] if day >= today}
+        if not future:
+            return "Expired"
+        entry = self.catalogue.get(watch["catalogue"])
+        if (
+            not entry
+            or (entry["movie"], entry["city"]) != (watch["movie"], watch["city"])
+            or not future <= set(entry["dates"])
+            or not set(watch["providers"]) <= entry["providers"].keys()
+        ):
+            return "Paused · catalogue changed"
+        return "Watching"
+
+    def _watches(self, chat):
+        return [
+            (row["id"], json.loads(row["preferences"]))
+            for row in self.db.execute(
+                "SELECT id, preferences FROM beta_watches WHERE chat=? ORDER BY id", (chat,)
+            )
+        ]
+
+    def routes(self, at):
+        routes = {}
+        for row in self.db.execute(
+            """
+            SELECT chat, created, preferences FROM beta_watches
+            WHERE chat=? OR chat IN (SELECT chat FROM beta_members)
+        """,
+            (self.admin,),
+        ):
+            watch = json.loads(row["preferences"])
+            if self._state(watch, at) == "Watching":
+                routes.setdefault(row["chat"], []).append((row["created"], watch))
+        return routes
+
+    def eligible(self, routes, target, performance, offers, at):
+        watches = [
+            watch
+            for created, watch in routes.get(target, ())
+            if created < performance["first_seen"]
+            and watch["city"] == performance["city"]
+            and normalized(watch["movie"]) == normalized(performance["movie"])
+        ]
+        return [
+            offer
+            for offer in offers
+            if watches
+            and any(
+                offer["provider"] in watch["providers"]
+                and preference_matches(Show.from_dict(offer), watch, self.aliases, at)
+                for watch in watches
+            )
+        ]
+
+    def handle(self, update, at, username=None):
+        """Commit the update and its mutations together before acknowledging it."""
+        at = at.astimezone(UTC)
+        callback = update.get("callback_query")
+        message = callback.get("message") if callback else update.get("message")
+        if not message or message.get("chat", {}).get("type") != "private":
+            return None, None, None
+        sender = callback if callback else message
+        chat_id = message["chat"].get("id")
+        if type(chat_id) is not int or chat_id <= 0 or sender.get("from", {}).get("id") != chat_id:
+            return None, None, None
+        chat = str(chat_id)
+        data = sender.get("data" if callback else "text", "")
+        query = callback.get("id") if callback else None
+        if not isinstance(data, str) or len(data) > 1500:
+            return query, chat, None
+        if not self._is_member(chat):
+            command, _, code = data.strip().partition(" ")
+            if (
+                callback
+                or command != "/start"
+                or not re.fullmatch(r"invite_[\w-]{24}", code, re.ASCII)
+            ):
+                return None, None, None
+            if not self.db.execute(
+                "SELECT 1 FROM beta_invites WHERE digest=? AND expires>?",
+                (digest(code), at.isoformat()),
+            ).fetchone():
+                return None, None, None
+        with self.db:
+            self.db.execute(
+                "DELETE FROM beta_updates WHERE seen < ?", ((at - timedelta(days=2)).isoformat(),)
+            )
+            if not self.db.execute(
+                "INSERT OR IGNORE INTO beta_updates VALUES (?, ?)",
+                (update["update_id"], at.isoformat()),
+            ).rowcount:
+                return query, chat, None
+            reply = self._handle(chat, data.strip(), bool(callback), at, username)
+        return query, chat, reply
+
+    def _is_member(self, chat):
+        return (
+            chat == self.admin
+            or self.db.execute("SELECT 1 FROM beta_members WHERE chat=?", (chat,)).fetchone()
+            is not None
+        )
+
+    def _handle(self, chat, text, callback, at, username):
+        command, _, arg = text.partition(" ")
+        if not self._is_member(chat):
+            self.db.execute("DELETE FROM beta_invites WHERE digest=?", (digest(arg),))
+            self.db.execute("INSERT INTO beta_members(chat) VALUES (?)", (chat,))
+            return Reply("You’re in! Create an alert or view your alerts here.", MENU)
+
+        if not callback and chat == self.admin and command in ("/invite", "/members", "/revoke"):
+            return self._admin(command, arg, at, username)
+        if not callback and command in ("/start", "/help"):
+            text = "Create an alert for new matching shows, or manage your existing alerts."
+            if chat == self.admin:
+                text += "\nAdmin commands: /invite, /members, /revoke <guest number>."
+            return Reply(text, MENU)
+        if (not callback and command == "/watches") or (callback and text == "watches"):
+            return self._list(chat, at)
+        if (not callback and command == "/cancel") or (callback and text == "cancel"):
+            self.db.execute("DELETE FROM beta_drafts WHERE chat=?", (chat,))
+            return Reply("Setup cancelled.", MENU)
+        if (not callback and command == "/new") or (callback and text == "new"):
+            return self._begin(chat, at)
+        if callback and re.fullmatch(r"(?:edit|stop|confirm):[0-9]{1,18}", text):
+            action, _, watch_id = text.partition(":")
+            return self._manage(chat, action, int(watch_id), at)
+
+        row = self.db.execute(
+            "SELECT preferences FROM beta_drafts WHERE chat=?", (chat,)
+        ).fetchone()
+        if row:
+            return self._draft_action(chat, json.loads(row[0]), text, callback, at)
+        return Reply("Choose what you’d like to do.", MENU)
+
+    def _expire_invites(self, at):
+        self.db.execute("DELETE FROM beta_invites WHERE expires <= ?", (at.isoformat(),))
+
+    def _admin(self, command, arg, at, username):
+        self._expire_invites(at)
+        members = self.db.execute("SELECT id, chat FROM beta_members ORDER BY id").fetchall()
+        outstanding = self.db.execute("SELECT COUNT(*) FROM beta_invites").fetchone()[0]
+        if command == "/members":
+            numbers = ", ".join(str(row["id"]) for row in members) or "none"
+            return Reply(
+                f"Guests: {len(members)}/{MAX_GUESTS}\nGuest numbers: {numbers}\nUnused invites: {outstanding}"
+            )
+        if command == "/revoke":
+            row = next((member for member in members if str(member["id"]) == arg), None)
+            if row is None:
+                return Reply("Use /members, then /revoke followed by a guest number.")
+            guest = row["chat"]
+            for table in ("beta_members", "beta_watches", "beta_drafts"):
+                self.db.execute(f"DELETE FROM {table} WHERE chat=?", (guest,))
+            return Reply(f"Guest {arg} was removed and their alerts were stopped.")
+        if len(members) + outstanding >= MAX_GUESTS:
+            return Reply("All guest places are taken or reserved by outstanding invites.")
+        code = "invite_" + secrets.token_urlsafe(18)
+        expires = (at + timedelta(days=2)).isoformat()
+        self.db.execute("INSERT INTO beta_invites VALUES (?, ?)", (digest(code), expires))
+        how = (
+            f"https://t.me/{username}?start={code}"
+            if username
+            else f"Send /start {code} to this bot."
+        )
+        return Reply(f"One guest can use this invite within 48 hours.\n{how}")
+
+    def _list(self, chat, at):
+        watches = self._watches(chat)
+        if not watches:
+            return Reply("You have no saved alerts.", MENU)
+        text, buttons = [], []
+        for watch_id, watch in watches:
+            text.append(f"#{watch_id} · {self._state(watch, at)}\n{summary(watch)}")
+            buttons.append(
+                [
+                    (f"Edit #{watch_id}", f"edit:{watch_id}"),
+                    (f"Stop #{watch_id}", f"stop:{watch_id}"),
+                ]
+            )
+        return Reply("\n\n".join(text), [*buttons, *MENU])
+
+    def _manage(self, chat, action, watch_id, at):
+        watch = dict(self._watches(chat)).get(watch_id)
+        if watch is None:
+            return Reply("That alert is no longer available.", MENU)
+        if action == "stop":
+            return Reply(
+                f"Stop this alert for {watch['movie']}?",
+                [[("Stop alert", f"confirm:{watch_id}"), ("Keep it", "watches")]],
+            )
+        if action == "confirm":
+            self.db.execute("DELETE FROM beta_watches WHERE id=? AND chat=?", (watch_id, chat))
+            return Reply(f"Alert #{watch_id} stopped.", MENU)
+        field = "home" if watch["catalogue"] in self.catalogue else "catalogue"
+        draft = {**watch, "id": watch_id, "nonce": secrets.token_hex(5), "field": field}
+        return self._draft_reply(chat, draft, at)
+
+    def _begin(self, chat, at):
+        draft = {"nonce": secrets.token_hex(5), "id": None, "field": "catalogue"}
+        return self._draft_reply(chat, draft, at)
+
+    def _draft_reply(self, chat, draft, at, error=None):
+        self.db.execute(
+            "INSERT INTO beta_drafts VALUES (?, ?) ON CONFLICT(chat) DO UPDATE SET preferences=excluded.preferences",
+            (chat, json.dumps(draft)),
+        )
+        reply = self._form(draft, at)
+        if error:
+            reply.text = f"{error}\n\n{reply.text}"
+        return reply
+
+    def _form(self, draft, at):
+        field = draft["field"]
+        entry = self.catalogue.get(draft.get("catalogue"))
+        nonce = draft["nonce"]
+
+        def option(label, target):
+            return label, f"{nonce}:{target}"
+
+        cancel = [[("Cancel setup", "cancel")]]
+        back = [[option("Done", "home"), *cancel[0]]]
+        if field == "catalogue" or not entry:
+            entries = [
+                [option(f"{item['movie'][:45]} · {item['city'][:16].title()}", f"pick:{key}")]
+                for key, item in self.catalogue.items()
+                if self._days(item, at)
+            ]
+            text = (
+                "Choose a movie and city." if entries else "There are no upcoming catalogue dates."
+            )
+            return Reply(text, [*entries, *back] if entry else [*entries, *cancel])
+        if field == "home":
+            return Reply(
+                summary(draft),
+                [
+                    [option("Movie and city", "catalogue"), option("Dates", "dates")],
+                    [option("Showtimes", "time_windows"), option("Platforms", "providers")],
+                    [option(label, key) for key, label in FIELDS.items()],
+                    [option("Save alert", "save"), *cancel[0]],
+                ],
+            )
+        if field == "dates" or field == "providers":
+            values = self._days(entry, at) if field == "dates" else sorted(entry["providers"])
+            labels = values if field == "dates" else [NAMES[p] for p in values]
+            buttons = [
+                [option(("✓ " if value in draft[field] else "○ ") + label, f"toggle:{value}")]
+                for value, label in zip(values, labels, strict=True)
+            ]
+            return Reply(
+                f"Choose {field}, then tap Done.", [*buttons, [option("Select all", "all")], *back]
+            )
+        if field == "time_windows":
+            return Reply(
+                "Send times in IST, for example 18:00-22:00. Use commas for multiple ranges. "
+                "For date-specific times, start a line with a selected date, for example 2026-12-17 18:00-22:00. "
+                "A date-specific line overrides the default window. Dates without a window allow any time.",
+                [[option("Any time", "any")], *back],
+            )
+        options = PRESETS.get(field, ())
+        if field == "theatres":
+            options = self._theatres(entry)
+        buttons = [
+            [option(("✓ " if value in draft[field] else "○ ") + value[:44], f"preset:{i}")]
+            for i, value in enumerate(options)
+        ]
+        return Reply(
+            f"Choose {FIELDS[field].lower()} below, type up to five exact names separated by commas, or choose Any.",
+            [*buttons, [option("Any", "any")], *back],
+        )
+
+    def _theatres(self, entry):
+        return tuple(alias["name"] for alias in self.aliases if alias["city"] == entry["city"])[:8]
+
+    def _draft_action(self, chat, draft, text, callback, at):
+        field = draft["field"]
+        entry = self.catalogue.get(draft.get("catalogue"))
+        if callback:
+            nonce, _, action = text.partition(":")
+            if nonce != draft["nonce"]:
+                return Reply(
+                    "That setup screen expired. Open your alerts or start a new setup.", MENU
+                )
+            name, _, value = action.partition(":")
+            if name == "pick" and field == "catalogue" and value in self.catalogue:
+                selected = self.catalogue[value]
+                days = self._days(selected, at)
+                if not days:
+                    return self._draft_reply(chat, draft, at, "That movie has no upcoming dates.")
+                if value != draft.get("catalogue") or (draft["movie"], draft["city"]) != (
+                    selected["movie"],
+                    selected["city"],
+                ):
+                    draft.update(
+                        catalogue=value,
+                        movie=selected["movie"],
+                        city=selected["city"],
+                        dates=days,
+                        providers=sorted(selected["providers"]),
+                        time_windows={},
+                        languages=[],
+                        formats=[],
+                        theatres=[],
+                    )
+                draft["field"] = "home"
+            elif name == "catalogue" or (
+                entry and name in ("home", "dates", "providers", "time_windows", *FIELDS)
+            ):
+                draft["field"] = name
+            elif name == "save" and field == "home" and entry:
+                return self._save(chat, draft, at)
+            elif entry and field in ("dates", "providers") and name in ("toggle", "all"):
+                options = self._days(entry, at) if field == "dates" else sorted(entry["providers"])
+                if name == "all":
+                    draft[field] = options
+                elif value in options:
+                    draft[field] = sorted(set(draft[field]) ^ {value})
+                if field == "dates":
+                    draft["time_windows"] = {
+                        day: ranges
+                        for day, ranges in draft["time_windows"].items()
+                        if day == "*" or day in draft["dates"]
+                    }
+            elif entry and field in FIELDS and name == "preset" and value.isdecimal():
+                options = self._theatres(entry) if field == "theatres" else PRESETS[field]
+                if len(value) == 1 and int(value) < len(options):
+                    selected = sorted(set(draft[field]) ^ {options[int(value)]})
+                    if len(selected) > 5:
+                        return self._draft_reply(chat, draft, at, "Choose up to five values.")
+                    draft[field] = selected
+            elif name == "any" and field in (*FIELDS, "time_windows"):
+                draft[field] = {} if field == "time_windows" else []
+                draft["field"] = "home"
+        elif entry and (field in FIELDS or field == "time_windows"):
+            try:
+                if field == "time_windows":
+                    draft[field] = parse_windows(text, draft["dates"])
+                else:
+                    values = sorted(set(value.strip() for value in text.split(",")))
+                    if len(values) > 5 or any(
+                        not 1 <= len(value) <= 60 or any(ord(c) < 32 for c in value)
+                        for value in values
+                    ):
+                        raise ValueError("Enter one to five names, separated by commas.")
+                    draft[field] = values
+            except ValueError as exc:
+                return self._draft_reply(chat, draft, at, str(exc))
+            draft["field"] = "home"
+        return self._draft_reply(chat, draft, at)
+
+    def _save(self, chat, draft, at):
+        if not draft["dates"] or not draft["providers"]:
+            return self._draft_reply(chat, draft, at, "Select at least one date and platform.")
+        watch = {k: v for k, v in draft.items() if k not in ("id", "nonce", "field")}
+        if self._state(watch, at) != "Watching":
+            return self._draft_reply(
+                chat, draft, at, "Review the dates, platforms and catalogue selection."
+            )
+        existing = dict(self._watches(chat))
+        watch_id = draft["id"]
+        if watch_id is not None and watch_id not in existing:
+            self.db.execute("DELETE FROM beta_drafts WHERE chat=?", (chat,))
+            return Reply("That alert has already been stopped.", MENU)
+        if watch_id is None:
+            current = []
+            for old_id, old in existing.items():
+                if self._state(old, at) == "Expired":
+                    self.db.execute(
+                        "DELETE FROM beta_watches WHERE id=? AND chat=?", (old_id, chat)
+                    )
+                else:
+                    current.append(old)
+            if len(current) >= MAX_WATCHES:
+                return self._draft_reply(
+                    chat,
+                    draft,
+                    at,
+                    f"You can save up to {MAX_WATCHES} alerts. Stop an existing alert first.",
+                )
+            watch_id = self.db.execute(
+                "INSERT INTO beta_watches(chat, created, preferences) VALUES (?, ?, ?)",
+                (chat, at.isoformat(), json.dumps(watch)),
+            ).lastrowid
+        elif existing[watch_id] != watch:
+            self.db.execute(
+                "UPDATE beta_watches SET created=?, preferences=? WHERE id=? AND chat=?",
+                (at.isoformat(), json.dumps(watch), watch_id, chat),
+            )
+        self.db.execute("DELETE FROM beta_drafts WHERE chat=?", (chat,))
+        return Reply(
+            f"Alert #{watch_id} saved. I’ll send new matching booking openings here.\n\n{summary(watch)}",
+            MENU,
+        )

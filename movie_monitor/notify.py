@@ -49,18 +49,32 @@ class Telegram:
             )
         self.api_root = api_root
 
-    def send(self, target: str, text: str) -> str:
-        body = json.dumps(
-            {"chat_id": target, "text": text, "link_preview_options": {"is_disabled": True}}
-        ).encode()
+    def send(self, target: str, text: str, *, buttons=()) -> str:
+        payload = {"chat_id": target, "text": text, "link_preview_options": {"is_disabled": True}}
+        if buttons:
+            payload["reply_markup"] = {
+                "inline_keyboard": [
+                    [{"text": label, "callback_data": value} for label, value in row]
+                    for row in buttons
+                ]
+            }
+        result = self.call("sendMessage", payload)
+        if not isinstance(result, dict) or type(result.get("message_id")) is not int:
+            raise DeliveryError(
+                "Telegram returned an invalid delivery acknowledgement", ambiguous=True
+            )
+        return str(result["message_id"])
+
+    def call(self, method: str, payload: dict, *, timeout=20):
+        body = json.dumps(payload).encode()
         req = urllib.request.Request(
-            f"{self.api_root}/bot{self.token}/sendMessage",
+            f"{self.api_root}/bot{self.token}/{method}",
             data=body,
             headers={"Content-Type": "application/json"},
         )
         try:
             try:
-                response = urllib.request.urlopen(req, timeout=20)
+                response = urllib.request.urlopen(req, timeout=timeout)
             except urllib.error.HTTPError as exc:
                 response = exc
             with response:
@@ -72,7 +86,7 @@ class Telegram:
                     code in (400, 401, 403),
                     data.get("parameters", {}).get("retry_after"),
                 )
-            return str(data["result"]["message_id"])
+            return data["result"]
         except DeliveryError:
             raise
         except Exception as exc:
