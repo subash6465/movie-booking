@@ -14,9 +14,11 @@ class Client:
 
     def __init__(self, result):
         self.result = result
+        self.browser_http = []
 
     def get(self, *args, **kwargs):
         self.count += 1
+        self.browser_http.append(kwargs.get("browser_http"))
         if isinstance(self.result, Exception):
             raise self.result
         return Response(200, json.dumps(self.result))
@@ -76,7 +78,9 @@ class ProviderContractTests(unittest.TestCase):
                     self.assertEqual(result.http_status, status)
 
     def test_district_positive_stock_and_actual_date_are_preserved(self):
-        result = collector("district", district_payload()).collect("district", DAY)
+        district = collector("district", district_payload())
+        result = district.collect("district", DAY)
+        self.assertEqual(district.client.browser_http, [True])
         self.assertEqual(result.status, "OK")
         self.assertEqual(result.shows[0].availability, "AVAILABLE")
         self.assertEqual(result.shows[0].language, "English")

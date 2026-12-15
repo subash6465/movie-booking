@@ -7,13 +7,17 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from queue import Empty, Queue
 
+from .beta import BetaBot, catalogue_app
+from .beta_polling import BetaPoller
 from .bms import Catalogue, CinemaCollector
 from .config import generation, load_app
 from .core import IST, Observation, now, resolve_date
 from .delivery import deliver
+from .discovery import Discovery
 from .http import HttpClient
 from .ports import NotificationSender, ProviderCollector
 from .providers import Collector
@@ -63,9 +67,19 @@ def run(
     sender: NotificationSender | None = None,
     targets=(),
     report_path=None,
+    beta_admin=None,
 ):
-    app = load_app(config_path)
-    state = State(db_path)
+    if beta_admin is not None and (sender is None or not loop or cycles or targets):
+        raise ValueError(
+            "Beta mode needs a Telegram sender and an unbounded loop with private subscriptions"
+        )
+
+    def load_configuration():
+        loaded = load_app(config_path)
+        return catalogue_app(loaded) if beta_admin is not None else loaded
+
+    app = load_configuration()
+    state = State(db_path, beta=beta_admin is not None)
     root = Path(db_path).parent
     catalogue = Catalogue(
         str(root / "catalogue"), app["catalogue_refresh_seconds"], app["max_backoff_seconds"]
@@ -92,12 +106,18 @@ def run(
     report_due = 0
     report_path = Path(report_path) if report_path else root / "latest.json"
     readiness = ReadinessGate(app, wake=wake) if sender else None
+    discovery = Discovery(wake) if beta_admin is not None else None
+    beta = BetaBot(state.db, beta_admin, app, discovery) if discovery else None
+    poller = BetaPoller(sender, beta, stop, wake) if beta else None
+    collections = app["watches"] if not beta else []
 
     def emit(job, batch, obs):
         events.put((job, batch, obs))
         wake.set()
 
     def accept(job, obs):
+        if job.watch.get("beta_shared") and obs.requested_date not in job.watch["dates"]:
+            return  # A private watch can be stopped while this scan is in flight.
         try:
             accepted = state.ingest(
                 job.key, job.watch, obs, app["theatre_aliases"], freshness=app["freshness_seconds"]
@@ -146,7 +166,7 @@ def run(
 
     def sync_jobs():
         desired = {}
-        for watch in app["watches"]:
+        for watch in collections:
             if not watch.get("enabled", True):
                 continue
             key = generation(watch)
@@ -154,6 +174,10 @@ def run(
                 job_key = (key, provider)
                 if job_key in jobs:
                     job = jobs[job_key]
+                    if job.watch["dates"] != watch["dates"]:
+                        job.due = 0
+                        if job.cinema:
+                            job.cinema.seen_version = None
                     job.watch = watch
                     if job.cinema:
                         job.cinema.background_checks = app["bms_background_checks"]
@@ -198,6 +222,8 @@ def run(
 
     try:
         sync_jobs()
+        if poller:
+            poller.start()
         logger.info(
             "Loaded %s movie watches; telegram=%s; existing listings are silently baselined",
             len(app["watches"]),
@@ -211,8 +237,12 @@ def run(
                     stat = Path(config_path).stat()
                     signature = (stat.st_mtime_ns, stat.st_size)
                     if signature != config_signature:
-                        updated = load_app(config_path)
+                        updated = load_configuration()
                         app = updated
+                        if beta:
+                            beta.set_catalogue(app)
+                        else:
+                            collections = app["watches"]
                         if readiness:
                             readiness.app = app
                             readiness.prober.timeout = app["readiness_timeout_seconds"]
@@ -233,6 +263,14 @@ def run(
                             "Invalid preference configuration; notifications paused: %s", error
                         )
                     config_error = error
+            if poller:
+                poller.process_one()
+            routes = beta.routes(now()) if beta else None
+            if beta:
+                selected = beta.collections(routes, app, now())
+                if selected != collections:
+                    collections = selected
+                    sync_jobs()
             for job_key, job in list(jobs.items()):
                 drain()
                 if job.future and job.future.done():
@@ -320,11 +358,12 @@ def run(
                     state,
                     sender,
                     active,
-                    targets,
-                    app,
+                    routes.keys() if beta else targets,
+                    {**app, "watches": collections} if beta else app,
                     readiness=readiness,
                     last_sent=last_sent,
                     stop=stop,
+                    eligible=partial(beta.eligible, routes) if beta else None,
                 )
                 if sender and not config_error
                 else None
@@ -338,7 +377,7 @@ def run(
                 "running": True,
                 "telegram_enabled": bool(sender),
                 "config_error": config_error,
-                "watches": [w["id"] for w in app["watches"] if w.get("enabled", True)],
+                "watches": [w["id"] for w in collections if w.get("enabled", True)],
                 "providers": list(health.values()),
                 "state": state.status(),
                 "delivery": delivery,
@@ -375,6 +414,10 @@ def run(
             wake.clear()
     finally:
         stop.set()
+        if poller:
+            poller.close()
+        if discovery:
+            discovery.close()
         executor.shutdown(wait=True, cancel_futures=True)
         if readiness:
             readiness.close()

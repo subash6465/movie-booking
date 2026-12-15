@@ -1,5 +1,5 @@
 [Unit]
-Description=Movie booking opening alerts
+Description=Invite-only movie booking alerts on Telegram
 Wants=network-online.target
 After=network-online.target
 StartLimitIntervalSec=0
@@ -7,21 +7,20 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 User=ubuntu
-WorkingDirectory=/home/ubuntu/movie-booking
+WorkingDirectory=/home/ubuntu/movie-booking-beta
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
-ExecStart=/home/ubuntu/movie-booking/.venv/bin/python monitor.py --config config.json --db data/watch/state.sqlite3 --loop --notify
+ExecStart=/home/ubuntu/movie-booking-beta/.venv/bin/python -m movie_monitor --beta --loop --notify
 Restart=on-failure
 RestartSec=15
-TimeoutStopSec=45
+TimeoutStopSec=60
 KillSignal=SIGTERM
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/home/ubuntu/movie-booking/data
-MemoryMax=650M
+ReadWritePaths=/home/ubuntu/movie-booking-beta/data
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=100
 

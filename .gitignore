@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 .env
 config.json
+config.beta.json
 data/
 .pytest_cache/
 .ruff_cache/

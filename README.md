@@ -1,14 +1,15 @@
-# Movie Booking Watch
+# Movie Hawk
 
-A Python service that watches movie listings and sends Telegram alerts when a
-new matching show becomes bookable. Supports BookMyShow and District,
-with up to five independent movie preferences in one JSON file.
+Movie Hawk watches BookMyShow and District and sends a Telegram alert when a
+matching show becomes bookable. Invited guests create, view, edit and stop
+their own alerts in a private chat. They can choose the movie, city, dates,
+showtimes, theatres, languages and formats.
 
-The bot sends **booking-opening alerts only**. Failures, recovery events and
-provider coverage details stay in local logs and status files. No seat holds,
-booking automation, payment handling or web UI are included.
+Start with up to five invited guests and two active alerts per person. For the
+bot and deployment, see [Movie Hawk setup](docs/telegram-beta.md) and
+[Oracle operations](docs/operations.md).
 
-## Quick start
+## Run the JSON-configured monitor locally
 
 Requires Python 3.12+; Python 3.12 is the recommended runtime. No browser or
 Chromium installation is needed. Run commands from the project directory.
@@ -108,15 +109,10 @@ Keep the production database: deleting it loses deduplication history. A process
 lock prevents two monitors from using the same database. Runtime data, credentials,
 virtual environments and generated artifacts are excluded from source control.
 
-```bash
-.venv/bin/python -m movie_monitor --notify --status
-sudo journalctl -u movie-watch -n 50 --no-pager
-```
-
-`--status` reads JSON only; it does not need credentials or change database state.
-Operational messages never go to the Telegram group. For services, logs use the
-systemd journal; [operations](docs/operations.md) covers installation, diagnostics
-and safe manual database backups. Automatic backups are intentionally absent.
+`--notify --status` reads the JSON-configured monitor's status file without
+needing credentials or changing database state. Movie Hawk uses
+`--beta --status` and logs to the systemd journal. See
+[operations](docs/operations.md) for diagnostics and manual database backups.
 
 ## Development
 

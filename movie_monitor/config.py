@@ -22,6 +22,8 @@ def generation(watch: dict) -> str:
     # Scheduling and display ID changes don't create a new startup baseline.
     preferences = {k: v for k, v in watch.items() if k not in ("poll_seconds", "id", "enabled")}
     preferences = copy.deepcopy(preferences)
+    if preferences.get("beta_shared"):
+        preferences.pop("dates", None)
     if "bookmyshow" in preferences.get("providers", {}):
         preferences["providers"]["bookmyshow"].pop("event_codes", None)
     return hashlib.sha256(json.dumps(preferences, sort_keys=True).encode()).hexdigest()

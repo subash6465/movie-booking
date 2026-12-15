@@ -297,7 +297,9 @@ def parse_venue(data, config, venue, day):
                     )
                     if raw == "0":
                         availability = "UNAVAILABLE"
-                    url = f"https://in.bookmyshow.com/movies/{config['city']}/{config['providers']['bookmyshow'].get('slug', 'movie')}/buytickets/{code}/{day.replace('-', '')}"
+                    settings = config["providers"]["bookmyshow"]
+                    city_slug = settings.get("city_slug", config["city"])
+                    url = f"https://in.bookmyshow.com/movies/{city_slug}/{settings.get('slug', 'movie')}/buytickets/{code}/{day.replace('-', '')}"
                     shows.append(
                         Show(
                             "bookmyshow",
@@ -315,6 +317,7 @@ def parse_venue(data, config, venue, day):
                             item.get("ScreenName", ""),
                             details=bms_details(item, child),
                             booking_data={
+                                "event_group": group,
                                 "show_seat_number": detail.get("Venues", {}).get("ShowSeatNo"),
                                 "best_seats_available": detail.get("Venues", {}).get(
                                     "BestSeatsAvail"
@@ -385,8 +388,9 @@ class CinemaCollector:
         }
 
     def collect_dates(self, days, emit=None):
-        city = self.config["city"]
-        region = self.config["providers"]["bookmyshow"]["region_code"]
+        settings = self.config["providers"]["bookmyshow"]
+        city = settings.get("city_slug", self.config["city"])
+        region = settings["region_code"]
         self.catalogue.ensure_refresh(city, region)
         venues, fresh, error = self.catalogue.snapshot(city, region)
         self.catalogue_fresh, self.catalogue_error = fresh, error

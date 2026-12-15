@@ -11,8 +11,8 @@ and deduplication rules with controlled payloads.
 | District | City/movie page state for language/format discovery, then `/gw/consumer/movies/v5/movie` | content ID/title, city, variant, actual dates, show/category stock and disabled flags |
 | BookMyShow | `/CITY/cinemas` catalogue, then `/api/v3/mobile/showtimes/byvenue` | region, venue, film group/title, discovered child IDs, date consistency, sellable categories/cutoff/session flags |
 
-BookMyShow uses browser-compatible HTTP through curl-cffi, without a browser
-process. Catalogue refresh runs independently; cached known cinemas can continue
+District catalogue and showtime reads and BookMyShow reads use curl-cffi. Cinema
+catalogue refresh runs independently, and cached known cinemas can continue
 through catalogue failures. Per-cinema probes read published date hints and then
 fetch/validate requested dates. A completely new cinema can be missed while city
 discovery is blocked. Cached catalogue data does not establish a fresh negative
@@ -24,6 +24,12 @@ failures, never evidence that there are no shows. Requests have timeouts, pacing
 size bounds and independent exponential retry clocks (normally capped at 15
 minutes). This does not guarantee a provider will allow a cloud IP indefinitely.
 There are no proxies, CAPTCHA workarounds or credentialed customer sessions.
+
+Within each service, HTTP 429 pauses requests to the affected host and honors
+`Retry-After`. HTTP 403 and retryable server or transport failures pause the
+affected endpoint. When a cooldown expires, one request probes for recovery
+before normal polling resumes. A failed connection opens a fresh HTTP session
+on the next attempt. Provider errors do not restart the service.
 
 Stock checks require positive, consistent availability. A listing can still sell
 out before checkout. Platform booking links lead to supported provider movie/show

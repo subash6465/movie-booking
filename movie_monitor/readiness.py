@@ -452,6 +452,8 @@ class ReadinessGate:
             elif entry.result.status == "UNKNOWN" and row.get("bms_absence_checked", True):
                 offers.append({**offer, "first_ready_at": None})
                 listing_fallback = True
+        if (offer_filter := row.get("offer_filter")) is not None:
+            offers = offer_filter(offers, at)
         if not offers:
             return None
         verified_times = [o["first_ready_at"] for o in offers if o.get("first_ready_at")]

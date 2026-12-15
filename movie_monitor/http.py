@@ -10,6 +10,7 @@ import urllib.parse
 import urllib.request
 import zlib
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 
 
 class FetchError(RuntimeError):
@@ -31,9 +32,83 @@ class Response:
             raise FetchError("Expected JSON, received HTML or malformed data", self.status) from exc
 
 
+@dataclass
+class Cooldown:
+    until: float
+    status: int | None
+    failures: int
+    probing: bool = False
+
+
+class ProviderRecovery:
+    """Share rate-limit cooldowns across requests in one service process."""
+
+    hosts = {"www.district.in", "in.bookmyshow.com", "services-in.bookmyshow.com"}
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.entries = {}
+
+    def start(self, url, *, claim):
+        host, route = url.netloc, url.path or "/"
+        if host not in self.hosts:
+            return ()
+        with self.lock:
+            now = self.clock()
+            keys = tuple(key for key in ((host, ""), (host, route)) if key in self.entries)
+            for key in keys:
+                entry = self.entries[key]
+                if entry.probing or entry.until > now:
+                    retry = max(1, int(entry.until - now + 0.999))
+                    reason = f"HTTP {entry.status}" if entry.status else "Network/client failure"
+                    raise FetchError(f"{reason} (provider cooldown)", entry.status, retry)
+            if claim:
+                for key in keys:
+                    self.entries[key].probing = True
+            return keys
+
+    def finish(self, url, claimed, error):
+        host, route = url.netloc, url.path or "/"
+        if host not in self.hosts:
+            return
+        status = error.status if error else None
+        retryable = error and (status in (403, 429, 500, 502, 503, 504) or status is None)
+        failed = (host, "" if status == 429 else route) if retryable else None
+        with self.lock:
+            for key in claimed:
+                if key != failed:
+                    self.entries.pop(key, None)
+            if failed:
+                now = self.clock()
+                previous = self.entries.get(failed)
+                failures = previous.failures + 1 if failed in claimed else 1
+                base = 900 if status == 403 else 120 if status == 429 else 30
+                delay = max(min(900, base * 2 ** min(failures - 1, 5)), error.retry_after or 0)
+                if previous and failed not in claimed:
+                    previous.until = max(previous.until, now + delay)
+                else:
+                    self.entries[failed] = Cooldown(now + delay, status, failures)
+                for key, entry in list(self.entries.items()):
+                    if not entry.probing and entry.until < now - 3600:
+                        del self.entries[key]
+
+
+def retry_seconds(header):
+    if not header:
+        return None
+    if header.isascii() and header.isdecimal() and len(header) <= 12:
+        return int(header)
+    try:
+        return max(0, int(parsedate_to_datetime(header).timestamp() - time.time() + 0.999))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
 class HttpClient:
     _host_lock = threading.Lock()
     _host_requests: dict[str, float] = {}
+    _recovery = ProviderRecovery()
 
     def __init__(self, timeout: int = 25, min_gap: float = 1.0, max_age: int = 180):
         self.timeout = timeout
@@ -43,8 +118,7 @@ class HttpClient:
         self.bms_session = None
         self.max_age = max_age
 
-    def _pace(self, url: str):
-        host = urllib.parse.urlsplit(url).netloc
+    def _pace(self, host: str):
         with self._host_lock:
             scheduled = max(time.monotonic(), self._host_requests.get(host, 0) + self.min_gap)
             self._host_requests[host] = scheduled
@@ -52,7 +126,6 @@ class HttpClient:
         if delay > 0:
             time.sleep(delay)
         self.last_request[host] = time.monotonic()
-        self.count += 1
 
     def get(
         self,
@@ -69,7 +142,21 @@ class HttpClient:
     def _request(self, method, url, params, headers, browser_http, body=None):
         if params:
             url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
-        self._pace(url)
+        endpoint = urllib.parse.urlsplit(url)
+        self._recovery.start(endpoint, claim=False)
+        self._pace(endpoint.netloc)
+        claimed = self._recovery.start(endpoint, claim=True)
+        self.count += 1
+        error = None
+        try:
+            return self._send(method, url, headers, browser_http, body)
+        except FetchError as exc:
+            error = exc
+            raise
+        finally:
+            self._recovery.finish(endpoint, claimed, error)
+
+    def _send(self, method, url, headers, browser_http, body):
         retry_after = None
         try:
             if browser_http:
@@ -123,15 +210,13 @@ class HttpClient:
         except FetchError:
             raise
         except Exception as exc:
+            if browser_http and self.bms_session is not None:
+                session, self.bms_session = self.bms_session, None
+                session.close()
             # Deliberately omit request URLs, cookies and request headers.
             raise FetchError(f"Network/client failure: {type(exc).__name__}") from exc
         if result.status not in (200, 204):
-            retry = (
-                min(int(retry_after), 3600)
-                if isinstance(retry_after, str) and retry_after.isdigit()
-                else None
-            )
-            raise FetchError(f"HTTP {result.status}", result.status, retry)
+            raise FetchError(f"HTTP {result.status}", result.status, retry_seconds(retry_after))
         return result
 
     def close(self):
