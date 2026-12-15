@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import secrets
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, timedelta
 
@@ -634,6 +635,7 @@ class BetaBot:
             visible = (eligible + rest)[:10]
         cities = getattr(self.discovery, "cities", CITIES)
         city = cities.get(draft["browse_city"], (draft["browse_city"].title(), ""))[0]
+        title_counts = Counter(exact(movie["title"]) for movie in movies)
         buttons = []
         for i in visible[:10]:
             movie = movies[i]
@@ -642,22 +644,33 @@ class BetaBot:
                 if draft.get("matches") is not None and movie.get("release")
                 else ""
             )
+            if title_counts[exact(movie["title"])] > 1:
+                providers = [
+                    name
+                    for field, name in (("district", "District"), ("bms_path", "BookMyShow"))
+                    if movie.get(field)
+                ]
+                if providers:
+                    annotation += " · " + " / ".join(providers)
             token = choice_key(draft["browse_city"], movie)
             buttons.append([option(movie["title"][:55] + annotation, f"movie_pick:{token}")])
-        note = ""
-        if draft.get("unavailable"):
-            note = (
-                "\nSome listings are temporarily unavailable from "
-                + " and ".join(draft["unavailable"])
-                + "."
-            )
+        unavailable = draft.get("unavailable")
         title = f"Movies in {city}. Choose a title below, or type a movie name to search."
         if draft.get("matches") is not None:
             title = "Choose the exact listing you meant."
-        if not visible:
+        if unavailable and not movies:
+            providers = " and ".join(unavailable)
+            title = f"Couldn’t load movies in {city} from {providers}. Try Refresh list later."
+        elif not visible:
             title = f"No titles to show in {city}. Try another movie name or refresh the list."
+        if unavailable and movies:
+            title += (
+                "\nSome listings are temporarily unavailable from "
+                + " and ".join(unavailable)
+                + "."
+            )
         return Reply(
-            title + note,
+            title,
             [
                 *buttons,
                 [option("Change city", "city"), option("Refresh list", "refresh_movies")],

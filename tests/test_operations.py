@@ -63,6 +63,86 @@ def payload():
 
 
 class ScheduleTests(unittest.TestCase):
+    def test_provider_rate_limit_pauses_other_cinemas_until_single_probe_succeeds(self):
+        from unittest.mock import patch
+
+        from movie_monitor.http import FetchError, HttpClient, ProviderRecovery, Response
+
+        now = [100.0]
+        recovery = ProviderRecovery(lambda: now[0])
+        first, second = HttpClient(min_gap=0), HttpClient(min_gap=0)
+        bms = "https://in.bookmyshow.com"
+        district = "https://www.district.in/movies/chennai-movie-tickets"
+        with (
+            patch.object(HttpClient, "_recovery", recovery),
+            patch.object(HttpClient, "_send", side_effect=FetchError("HTTP 429", 429, 150)) as send,
+        ):
+            with self.assertRaisesRegex(FetchError, "HTTP 429"):
+                first.get(bms + "/cinemas/one")
+            now[0] = 249
+            with self.assertRaisesRegex(FetchError, "cooldown"):
+                second.get(bms + "/cinemas/two")
+            send.assert_called_once()
+            send.side_effect = None
+            send.return_value = Response(200, "ok")
+            self.assertEqual(second.get(district).text, "ok")
+            now[0] = 250
+
+            def probe(*args):
+                with self.assertRaisesRegex(FetchError, "cooldown"):
+                    first.get(bms + "/cinemas/three")
+                return Response(200, "recovered")
+
+            send.side_effect = probe
+            self.assertEqual(second.get(bms + "/cinemas/two").text, "recovered")
+            send.side_effect = None
+            self.assertEqual(first.get(bms + "/cinemas/three").text, "ok")
+
+    def test_access_denial_is_isolated_to_the_failing_endpoint(self):
+        from unittest.mock import patch
+
+        from movie_monitor.http import FetchError, HttpClient, ProviderRecovery, Response
+
+        client = HttpClient(min_gap=0)
+        bms = "https://in.bookmyshow.com"
+        with (
+            patch.object(HttpClient, "_recovery", ProviderRecovery()),
+            patch.object(
+                HttpClient, "_send", side_effect=[FetchError("HTTP 403", 403), Response(200, "ok")]
+            ) as send,
+        ):
+            with self.assertRaisesRegex(FetchError, "HTTP 403"):
+                client.get(bms + "/blocked")
+            with self.assertRaisesRegex(FetchError, "cooldown"):
+                client.get(bms + "/blocked", {"date": "2030-01-02"})
+            self.assertEqual(client.get(bms + "/healthy").text, "ok")
+            self.assertEqual(send.call_count, 2)
+
+    def test_transient_transport_failure_reopens_a_session_after_cooldown(self):
+        from unittest.mock import Mock, patch
+
+        from movie_monitor.http import FetchError, HttpClient, ProviderRecovery
+
+        now = [100.0]
+        client = HttpClient(min_gap=0)
+        old, fresh = Mock(), Mock()
+        old.get.side_effect = TimeoutError
+        fresh.get.return_value = Mock(status_code=200, content=b"ok", text="ok", headers={})
+        url = "https://www.district.in/movies/example"
+        with (
+            patch.object(HttpClient, "_recovery", ProviderRecovery(lambda: now[0])),
+            patch("curl_cffi.requests.Session", side_effect=[old, fresh]) as session,
+        ):
+            with self.assertRaisesRegex(FetchError, "TimeoutError"):
+                client.get(url, browser_http=True)
+            old.close.assert_called_once()
+            with self.assertRaisesRegex(FetchError, "cooldown"):
+                client.get(url, browser_http=True)
+            session.assert_called_once()
+            now[0] = 130
+            self.assertEqual(client.get(url, browser_http=True).text, "ok")
+            self.assertEqual(session.call_count, 2)
+
     def test_bms_requests_revalidation_and_preserves_explicit_headers(self):
         from movie_monitor.http import HttpClient
 

@@ -11,6 +11,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from difflib import SequenceMatcher
+from itertools import chain
 from urllib.parse import urlsplit
 
 from .config import normalized
@@ -268,21 +269,52 @@ def bms_list(html, slug):
             continue
         url = urlsplit(link)
         match = re.fullmatch(r"/movies/([a-z-]+)/([a-z0-9-]+)/(ET\d+|EG\d+)/?", url.path)
+        if not match:
+            match = re.fullmatch(r"/([a-z-]+)/movies/([a-z0-9-]+)/(ET\d+|EG\d+)/?", url.path)
         if not match or match[1] != slug or url.netloc not in ("", "in.bookmyshow.com"):
             continue
-        listing[match[3]] = {
+        movie = {
             "title": title[0],
             "release": release_date(item.get("datePublished") or item.get("releaseDate")),
             "local": True,
-            "bms_path": url.path,
+            "bms_path": f"/movies/{slug}/{match[2]}/{match[3]}",
         }
+        if match[3] not in listing or movie["release"]:
+            listing[match[3]] = movie
     return list(listing.values())
+
+
+def bms_synopsis(html, movie):
+    try:
+        state = bms_state(html)
+    except ValueError:
+        return
+    _, _, city, _, code = movie["bms_path"].rstrip("/").split("/")
+    region = state.get("cookies", {}).get("rgn", {})
+    region_code = region.get("regionCode")
+    if region.get("regionNameSlug") != city or not isinstance(region_code, str):
+        return
+    for query in state.get("synopsisMoviesApi", {}).get("queries", {}).values():
+        args = query.get("originalArgs") or {}
+        event = (query.get("data") or {}).get("meta", {}).get("event", {})
+        if (
+            args.get("regionCode") == region_code
+            and args.get("eventcode") == event.get("eventCode")
+            and code in (event.get("eventCode"), event.get("eventGroupCode"))
+            and exact(event.get("eventName")) == exact(movie["title"])
+        ):
+            yield {
+                **event,
+                "eventTitle": event["eventName"],
+                "regionCode": region_code,
+                "languages": event.get("eventLanguage"),
+            }
 
 
 def bms_detail(html, movie):
     releases, groups, regions, languages = set(), set(), set(), []
     path = movie["bms_path"]
-    for item in bms_objects(html):
+    for item in chain(bms_synopsis(html, movie), bms_objects(html)):
         if exact(item.get("name") or item.get("eventTitle") or item.get("title")) != exact(
             movie["title"]
         ):
@@ -359,7 +391,6 @@ class Discovery:
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="beta-discovery")
         self.cache = OrderedDict()
         self.pending = {}
-        self.bms_retry_at = 0
         self.cities = dict(CITIES)
         self.theatre_cache = {}
         self.upcoming_cache = (0, [])
@@ -389,7 +420,8 @@ class Discovery:
         except Exception as exc:
             logger.warning("Beta catalogue lookup failed: %s", type(exc).__name__)
             value = {"error": "The catalogue is temporarily unavailable. Try again shortly."}
-        self.cache[key] = (time.monotonic() + (60 if value.get("error") else 900), value)
+        cache_seconds = 60 if value.get("error") or value.get("unavailable") else 900
+        self.cache[key] = (time.monotonic() + cache_seconds, value)
         if key[0] == "cities" and value.get("cities"):
             self.cities = value["cities"]
         self.cache.move_to_end(key)
@@ -404,16 +436,8 @@ class Discovery:
     def close(self):
         self.pool.shutdown(wait=True, cancel_futures=True)
 
-    def _bms(self, client, route):
-        if time.monotonic() < self.bms_retry_at:
-            raise FetchError("BookMyShow catalogue temporarily unavailable")
-        try:
-            return client.get(BMS + route).text
-        except FetchError as exc:
-            self.bms_retry_at = time.monotonic() + max(
-                900 if exc.status in (403, 429) else 60, exc.retry_after or 0
-            )
-            raise
+    def _catalogue_page(self, client, provider, route):
+        return client.get(provider + route, browser_http=True).text
 
     def _fetch(self, kind, city, value):
         if kind != "cities" and city not in self.cities:
@@ -421,7 +445,7 @@ class Discovery:
         client = HttpClient(timeout=7, max_age=3600)
         try:
             if kind == "cities":
-                bms = self._bms(client, "/regions")
+                bms = self._catalogue_page(client, BMS, "/regions")
                 district = client.get(
                     "https://cdn.district.in/sitemap/sitemap-movies-city.xml"
                 ).text
@@ -432,7 +456,9 @@ class Discovery:
                 expires, upcoming = self.upcoming_cache
                 if time.monotonic() >= expires:
                     upcoming, _ = district_list(
-                        district_payload(client.get(DISTRICT + "/movies/upcoming-movies").text)
+                        district_payload(
+                            self._catalogue_page(client, DISTRICT, "/movies/upcoming-movies")
+                        )
                     )
                     self.upcoming_cache = (time.monotonic() + 900, upcoming)
                 indices = name_matches(value, [movie["title"] for movie in upcoming])
@@ -444,12 +470,12 @@ class Discovery:
     def _city(self, client, city):
         district, bms, point, errors = [], [], None, []
         try:
-            html = client.get(f"{DISTRICT}/movies/{city}-movie-tickets").text
+            html = self._catalogue_page(client, DISTRICT, f"/movies/{city}-movie-tickets")
             district, point = district_list(district_payload(html), city=city)
         except (FetchError, ValueError, TypeError, KeyError):
             errors.append("District")
         try:
-            html = client.get(f"{DISTRICT}/movies/upcoming-movies-in-{city}").text
+            html = self._catalogue_page(client, DISTRICT, f"/movies/upcoming-movies-in-{city}")
             upcoming, upcoming_point = district_list(district_payload(html), city=city)
             known = {movie["district"]["content_id"] for movie in district}
             district.extend(
@@ -462,7 +488,8 @@ class Discovery:
         for prefix in ("movies", "upcoming-movies"):
             try:
                 slug = self.cities[city][1]
-                bms.extend(bms_list(self._bms(client, f"/explore/{prefix}-{slug}"), slug))
+                html = self._catalogue_page(client, BMS, f"/explore/{prefix}-{slug}")
+                bms.extend(bms_list(html, slug))
             except (FetchError, ValueError, TypeError, KeyError):
                 errors.append("BookMyShow")
                 break
@@ -475,9 +502,8 @@ class Discovery:
         if movie.get("district"):
             info = movie["district"]
             try:
-                html = client.get(
-                    f"{DISTRICT}/movies/{info['slug']}-movie-tickets-in-{city}-MV{info['content_id']}"
-                ).text
+                route = f"/movies/{info['slug']}-movie-tickets-in-{city}-MV{info['content_id']}"
+                html = self._catalogue_page(client, DISTRICT, route)
                 details = district_detail(district_payload(html), city, movie)
                 data.update(details)
                 if details["local"]:
@@ -488,7 +514,7 @@ class Discovery:
                 pass
         if movie.get("bms_path"):
             try:
-                details = bms_detail(self._bms(client, movie["bms_path"]), movie)
+                details = bms_detail(self._catalogue_page(client, BMS, movie["bms_path"]), movie)
                 data["providers"]["bookmyshow"] = details["settings"]
                 data["languages"] = labels([*data.get("languages", []), *details["languages"]])
                 if details["release"]:
@@ -508,7 +534,8 @@ class Discovery:
         if cached and cached[0] > time.monotonic():
             return cached[1]
         try:
-            payload = district_payload(client.get(f"{DISTRICT}/movies/cinemas-in-{city}").text)
+            html = self._catalogue_page(client, DISTRICT, f"/movies/cinemas-in-{city}")
+            payload = district_payload(html)
             if exact(payload.get("cityName")) != city:
                 return []
             names = labels(

@@ -84,6 +84,47 @@ class Parsers(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "verified movie group"):
             bms_detail(html.replace("EG987", "ET987"), cards[0])
 
+    def test_bookmyshow_synopsis_binds_catalogue_event_and_region(self):
+        item = {
+            "@type": "ListItem",
+            "name": "A: Film",
+            "url": "https://in.bookmyshow.com/chennai/movies/a-film/ET123",
+        }
+        html = '<script type="application/ld+json">' + json.dumps(item) + "</script>"
+        card = bms_list(html, "chennai")[0]
+        self.assertEqual(card["bms_path"], "/movies/chennai/a-film/ET123")
+        self.assertEqual(bms_list(html, "mumbai"), [])
+        event = {"eventCode": "ET123", "eventGroupCode": "EG987", "eventName": item["name"]}
+        query = {
+            "originalArgs": {"eventcode": "ET123", "regionCode": "CHEN"},
+            "data": {"meta": {"event": event}},
+        }
+        state = {
+            "cookies": {"rgn": {"regionNameSlug": "chennai", "regionCode": "CHEN"}},
+            "synopsisMoviesApi": {"queries": {"synopsis": query}},
+        }
+        detail = (
+            html
+            + '<script type="application/ld+json">'
+            + json.dumps({"name": item["name"], "datePublished": "2026-12-17"})
+            + "</script>"
+        )
+
+        def parse():
+            return bms_detail(
+                detail + "<script>window.__INITIAL_STATE__ = " + json.dumps(state), card
+            )
+
+        self.assertEqual(parse()["settings"]["event_group"], "EG987")
+        self.assertEqual(parse()["release"], "2026-12-17")
+        for key, value in (("eventcode", "ET999"), ("regionCode", "MUMB")):
+            with self.subTest(key=key):
+                original = query["originalArgs"][key]
+                query["originalArgs"][key] = value
+                with self.assertRaisesRegex(ValueError, "verified movie group"):
+                    parse()
+                query["originalArgs"][key] = original
+
     def test_new_city_requires_evidence_from_both_providers(self):
         cities = city_catalogue(
             "<loc>https://www.district.in/movies/sample-movie-tickets</loc>",
@@ -104,6 +145,7 @@ class FakeDiscovery:
         self.cities_requested = []
         self.both = False
         self.upcoming = []
+        self.unavailable = ["BookMyShow"]
         self.details_requested = []
 
     def movie(self, title, content_id, release="2029-12-24"):
@@ -122,7 +164,7 @@ class FakeDiscovery:
             return {
                 "movies": self.movies,
                 "coordinates": [13.2, 80.1],
-                "unavailable": ["BookMyShow"],
+                "unavailable": self.unavailable,
             }
         if kind == "search":
             return {"movies": self.upcoming}
@@ -160,6 +202,31 @@ class GuidedFlow(unittest.TestCase):
         self.discovery = FakeDiscovery()
         self.bot = BetaBot(self.state.db, "1", self.app, self.discovery)
         self.update_id = 0
+
+    def test_provider_failure_is_shown_instead_of_an_empty_catalogue(self):
+        self.discovery.movies = []
+        self.discovery.unavailable = ["District", "BookMyShow"]
+        self.update("/new", 1)
+        movies = self.update("Chennai", 1)
+        self.assertIn("Couldn’t load movies in Chennai from District and BookMyShow", movies.text)
+        self.assertNotIn("No titles", movies.text)
+        self.discovery.unavailable = []
+        self.assertIn("No titles to show in Chennai", self.press(movies, "Refresh list", 1).text)
+
+    def test_same_title_listings_include_the_provider(self):
+        self.discovery.movies = [
+            self.discovery.movie("A: Film", "123"),
+            {
+                "title": "A: Film",
+                "local": True,
+                "release": None,
+                "bms_path": "/movies/chennai/a/ET1",
+            },
+        ]
+        self.update("/new", 1)
+        result = self.update("Chennai", 1)
+        shown = {label for row in result.buttons for label, _ in row}
+        self.assertTrue({"A: Film · District", "A: Film · BookMyShow"} <= shown)
 
     def test_exact_title_outside_top_ten_through_to_private_watch_and_shared_collector(self):
         start = self.update("/new", 1)

@@ -30,7 +30,8 @@ class Collector:
             raise ValueError("Unsupported collector provider; use CinemaCollector for BookMyShow")
         slug = settings.get("slug", "movie")
         url = f"https://www.district.in/movies/{slug}-movie-tickets-in-{cfg['city']}-MV{cid}"
-        payload = next_data(self.client.get(url).text)["props"]["pageProps"]["data"]
+        html = self.client.get(url, browser_http=True).text
+        payload = next_data(html)["props"]["pageProps"]["data"]
         if payload.get("isGeneric"):
             movie_data = payload.get("movieData", {})
             movie = movie_data.get("meta", {}).get("movie", {})
@@ -106,7 +107,10 @@ class Collector:
                     "cinemaOrderLogic": "3",
                 }
                 response = self.client.get(
-                    "https://www.district.in/gw/consumer/movies/v5/movie", params, headers
+                    "https://www.district.in/gw/consumer/movies/v5/movie",
+                    params,
+                    headers,
+                    browser_http=True,
                 )
                 obs.http_status = response.status
                 if response.status == 204:
