@@ -2,7 +2,7 @@
 # Run as the Ubuntu login user in the uploaded project directory.
 # Installs project dependencies only; does not upgrade the OS or start a service.
 set -euo pipefail
-cd /home/ubuntu/movie-booking
+cd /home/ubuntu/movie-booking-beta
 
 sudo -n apt-get update
 sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-venv ca-certificates

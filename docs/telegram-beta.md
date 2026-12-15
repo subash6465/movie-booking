@@ -1,9 +1,8 @@
-# Invite-only Telegram beta
+# Movie Hawk setup
 
-Use a separate Telegram bot and `data/beta/state.sqlite3` for the beta. The
-personal monitor continues to read `config.json`, send to its existing chats,
-and use its existing state. Beta alerts are sent only to the private Telegram
-chat that saved the watch.
+Movie Hawk is the invite-only Telegram bot for creating and managing booking
+alerts. It stores subscriptions in `data/beta/state.sqlite3` and sends each
+alert to the private Telegram chat that saved it.
 
 ## Set up
 
@@ -45,11 +44,12 @@ chat that saved the watch.
    .venv/bin/python -m movie_monitor --beta --status
    ```
 
-Stop the foreground process before enabling the unit. The existing personal
-watchdog monitors the personal service. For beta operations, use its journal
-and `data/beta/latest.json`. Keep the beta SQLite database when updating source.
-It holds invitations, subscriptions, and alert receipts. The SQLite backup
-helper supports a separate beta source and destination through its CLI options.
+Stop the foreground process before enabling the unit. See
+[Oracle operations](operations.md) for the installation path, service status,
+and how to retire the legacy monitor. Use the journal and `data/beta/latest.json`
+for diagnostics. Keep the SQLite database when updating source to preserve
+invitations, subscriptions, and alert receipts. The SQLite backup helper accepts
+the beta database as its source through `--db data/beta/state.sqlite3`.
 
 ## Run the beta
 
@@ -73,6 +73,5 @@ helper supports a separate beta source and destination through its CLI options.
   checks and cross-platform deduplication follow the normal monitor policy.
 - Five guests is a starting operational ceiling. The provider scan is shared
   across guests. Adding a movie/city or more dates increases upstream requests.
-  Before increasing limits, measure VM memory and CPU with both services
-  running, review provider errors and retries, and confirm that the instance
-  still fits the OCI plan and current provider permissions.
+  Before increasing limits, measure Movie Hawk's memory and CPU usage and
+  review provider errors and retries.

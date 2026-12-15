@@ -2,49 +2,69 @@
 
 ## Oracle / Linux
 
-The existing installation is `/home/ubuntu/movie-booking`, running Ubuntu/Python
-3.12. Use an unprivileged service user. New Ubuntu hosts can use
-`scripts/oracle_setup.sh` to install the environment and run tests; it does not
-create credentials, configure free-tier resources or start the monitor.
+Movie Hawk runs on Ubuntu with Python 3.12 as the unprivileged `ubuntu` user in
+`/home/ubuntu/movie-booking-beta`. Run `scripts/oracle_setup.sh` there to install
+dependencies and run tests. Configure the bot and its credentials using the
+[Movie Hawk setup guide](telegram-beta.md) before enabling the service.
 
-The two service definitions and one timer live in `deploy/`:
+Install Movie Hawk's systemd unit from the project directory.
 
 ```bash
-sudo install -m 644 deploy/movie-watch.service /etc/systemd/system/movie-watch.service
-sudo install -m 644 deploy/movie-watch-health.service /etc/systemd/system/movie-watch-health.service
-sudo install -m 644 deploy/movie-watch-health.timer /etc/systemd/system/movie-watch-health.timer
+sudo install -m 644 deploy/movie-watch-beta.service /etc/systemd/system/movie-watch-beta.service
 sudo systemctl daemon-reload
-sudo systemctl enable --now movie-watch.service movie-watch-health.timer
+sudo systemctl enable --now movie-watch-beta.service
 ```
 
-The paths/user in the unit files are explicit; edit them if deploying elsewhere.
-The main service starts at boot, restarts on failure and handles SIGTERM.
-Both services restrict writes to `data/`. Memory and journal rate limits are set
-in the units. The health service runs once a minute and **never sends Telegram**.
+Edit the paths and user in the unit if deploying elsewhere. Movie Hawk starts
+at boot, restarts on failure, handles SIGTERM and restricts writes to `data/`.
 
 ```bash
-systemctl status movie-watch movie-watch-health.timer --no-pager
-journalctl -u movie-watch -n 50 --no-pager
-journalctl -u movie-watch-health -n 20 --no-pager
-.venv/bin/python -m movie_monitor --notify --status
+systemctl status movie-watch-beta.service --no-pager
+journalctl -u movie-watch-beta.service -n 50 --no-pager
+.venv/bin/python -m movie_monitor --beta --status
 ```
 
 Logs use UTC timestamps; show times and Telegram booking times use IST.
 Current provider errors, retries and rejected scopes are local diagnostics.
-Repeated identical scope failures do not flood the main-process log.
 
-Stop deliberately with `sudo systemctl disable --now movie-watch.service`.
-To resume, `sudo systemctl enable --now movie-watch.service`. The health evaluator
-recognizes a disabled service as an intentional pause. Disable the health timer
-as well only if the operator wants to stop local diagnostics entirely.
+Pause Movie Hawk with `sudo systemctl disable --now movie-watch-beta.service`.
+Re-enable it with `sudo systemctl enable --now movie-watch-beta.service`.
+
+### Retire the legacy Oracle monitor
+
+On a host with the old Avengers monitor and watchdog installed, verify Movie
+Hawk is active before removing the legacy units from `/etc/systemd/system`.
+
+```bash
+systemctl is-active movie-watch-beta.service
+sudo systemctl disable --now movie-watch-health.timer movie-watch.service
+sudo systemctl stop movie-watch-health.service
+sudo rm -- /etc/systemd/system/movie-watch.service \
+    /etc/systemd/system/movie-watch-health.service \
+    /etc/systemd/system/movie-watch-health.timer
+sudo systemctl daemon-reload
+for unit in movie-watch.service movie-watch-health.service; do
+    if systemctl is-failed --quiet "$unit"; then
+        sudo systemctl reset-failed "$unit"
+    fi
+done
+systemctl list-unit-files 'movie-watch*'
+systemctl is-active movie-watch-beta.service
+```
+
+Keep the legacy database if you need its alert history. Movie Hawk keeps its
+own subscriptions and SQLite database under `data/beta/`.
 
 ## Diagnose without changing booking state
 
-`data/watch/latest.json` includes provider scope errors, component retry status,
-config errors, pending/failed/unknown deliveries and unresolved theatre names.
+`data/beta/latest.json` reports Movie Hawk's active watches and provider status.
+Manual JSON-configured runs with notifications use `data/watch/latest.json`
+for provider scope errors, retry status, config errors, outstanding deliveries
+and unresolved theatre names.
 Check both `running` and `checked_at`; a forced kill cannot write a final report.
-The watchdog writes `data/ops/health-latest.json` and local FAILURE/RECOVERY events
-in `data/ops/health.sqlite3`. It cannot run during a full VM outage.
+The manual health helper, `scripts/check_health.py --ignore-service`, reads the
+JSON-configured monitor by default and writes a local report and event journal
+under `data/ops/`.
 
 `data/ops/first-opening-verification.json` stays `WAITING_FOR_REAL_EVENT` until a
 non-baseline production event has evidence and a Telegram acknowledgement. Tests
@@ -58,14 +78,12 @@ Never reset UNKNOWN deliveries blindly; the original POST may have succeeded.
 
 ## Safe update procedure
 
-1. Run lint, formatting, unit tests and config validation locally and in isolated
-   staging. Never share production state with a dry run.
-2. Stop the main service briefly, deploy source, then start it again. Keep
-   `config.json`, `.env` and the entire `data/` directory. Do not delete or rebuild
-   the SQLite file to apply a source update.
-3. Confirm service activity, config validity, preserved baseline/delivery counts,
-   provider status and fresh logs. HTTP 403/429 must remain visible as failures;
-   a source deployment is not proof of provider availability.
+1. Run lint, formatting, unit tests and `--beta --validate` locally and in
+   isolated staging with its own database.
+2. Stop `movie-watch-beta.service` briefly, deploy source and start it again.
+   Preserve `config.beta.json`, `.env` and the entire `data/` directory.
+3. Confirm service activity, config validity, preserved subscriptions and delivery
+   counts, provider status and fresh logs.
 4. Keep the previous source release available for rollback. Schema migrations,
    when introduced, need explicit versioning and compatibility tests.
 
@@ -81,7 +99,7 @@ scripts and reports are no longer supported commands.
 A safe database copy uses SQLite's online backup API, including committed WAL data:
 
 ```bash
-.venv/bin/python scripts/backup_state.py
+.venv/bin/python scripts/backup_state.py --db data/beta/state.sqlite3
 ```
 
 It verifies integrity and writes a local file under `data/backups/`. No timer,
