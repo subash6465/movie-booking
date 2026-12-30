@@ -1,7 +1,13 @@
+import gzip
+import io
 import json
+import os
+import sqlite3
 import tempfile
 import threading
 import unittest
+import zlib
+from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -9,10 +15,11 @@ from unittest.mock import patch
 from movie_monitor.bms import Catalogue, CinemaCollector
 from movie_monitor.config import generation, validate_app
 from movie_monitor.health import HealthJournal, conditions
-from movie_monitor.http import FetchError, Response
+from movie_monitor.http import FetchError, HttpClient, Response
 from movie_monitor.schedule import Schedule
 from movie_monitor.state import State
 from movie_monitor.verification import opening_verification
+from scripts.backup_state import backup_state
 from tests.test_watches import AT, DAY, Sender, obs, raw_app, show, watch
 
 
@@ -60,6 +67,57 @@ def payload():
         ],
         "ShowDatesArray": [{"DateCode": "20300102", "isDisabled": False}],
     }
+
+
+class ResponseAndBackupTests(unittest.TestCase):
+    def test_provider_response_limit_applies_to_decoded_bytes(self):
+        class ProviderResponse(io.BytesIO):
+            code = 200
+
+            def __init__(self, payload, encoding):
+                super().__init__(payload)
+                self.headers = {"Content-Encoding": encoding}
+
+        client = HttpClient(min_gap=0)
+        for encoding, compress in (("gzip", gzip.compress), ("deflate", zlib.compress)):
+            with (
+                self.subTest(encoding=encoding),
+                patch("movie_monitor.http.MAX_RESPONSE_BYTES", 128),
+                patch("movie_monitor.http.urllib.request.urlopen") as open_response,
+            ):
+                open_response.return_value = ProviderResponse(compress(b"a" * 128), encoding)
+                self.assertEqual(client.get("https://provider.invalid").text, "a" * 128)
+                open_response.return_value = ProviderResponse(compress(b"a" * 129), encoding)
+                with self.assertRaisesRegex(FetchError, "Decoded response exceeded"):
+                    client.get("https://provider.invalid")
+
+    def test_private_backup_contains_committed_wal_data(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            closing(sqlite3.connect(Path(directory) / "source.sqlite3")) as source,
+        ):
+            source.execute("PRAGMA journal_mode=WAL")
+            source.execute("CREATE TABLE example (value TEXT)")
+            source.execute("INSERT INTO example VALUES ('committed')")
+            source.commit()
+            output = Path(directory) / "backup"
+            target = backup_state(Path(directory) / "source.sqlite3", output)
+            self.assertEqual(list(output.iterdir()), [target])
+            with closing(sqlite3.connect(target)) as restored:
+                self.assertEqual(
+                    restored.execute("SELECT value FROM example").fetchall(), [("committed",)]
+                )
+            if os.name == "posix":
+                self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+
+    def test_failed_backup_leaves_no_candidate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source.sqlite3"
+            source.write_bytes(b"invalid SQLite data")
+            output = Path(directory) / "backup"
+            with self.assertRaises(sqlite3.DatabaseError):
+                backup_state(source, output)
+            self.assertEqual(list(output.iterdir()), [])
 
 
 class ScheduleTests(unittest.TestCase):

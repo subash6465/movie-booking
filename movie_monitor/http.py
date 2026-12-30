@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gzip
+import io
 import json
 import secrets
 import threading
@@ -11,6 +12,8 @@ import urllib.request
 import zlib
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
+
+MAX_RESPONSE_BYTES = 10_000_000
 
 
 class FetchError(RuntimeError):
@@ -171,7 +174,7 @@ class HttpClient:
                     headers={"Cache-Control": "no-cache", "Pragma": "no-cache", **(headers or {})},
                     **({"data": body} if body is not None else {}),
                 )
-                if len(res.content) > 10_000_000:
+                if len(res.content) > MAX_RESPONSE_BYTES:
                     raise FetchError("Response exceeded 10 MB limit", res.status_code)
                 age = res.headers.get("Age", "0")
                 if age.isdigit() and int(age) > self.max_age:
@@ -197,14 +200,20 @@ class HttpClient:
                     age = res.headers.get("Age", "0")
                     if age.isdigit() and int(age) > self.max_age:
                         raise FetchError("Provider cache age exceeds freshness limit", res.code)
-                    body = res.read(10_000_001)
-                    if len(body) > 10_000_000:
+                    body = res.read(MAX_RESPONSE_BYTES + 1)
+                    if len(body) > MAX_RESPONSE_BYTES:
                         raise FetchError("Response exceeded 10 MB limit", res.code)
-                    encoding = res.headers.get("Content-Encoding", "")
+                    encoding = res.headers.get("Content-Encoding", "").strip().lower()
                     if body[:2] == b"\x1f\x8b" or encoding == "gzip":
-                        body = gzip.decompress(body)
+                        with gzip.GzipFile(fileobj=io.BytesIO(body)) as decoded:
+                            body = decoded.read(MAX_RESPONSE_BYTES + 1)
                     elif encoding == "deflate":
-                        body = zlib.decompress(body)
+                        decoder = zlib.decompressobj()
+                        body = decoder.decompress(body, MAX_RESPONSE_BYTES + 1)
+                        if len(body) <= MAX_RESPONSE_BYTES and not decoder.eof:
+                            raise zlib.error("Incomplete deflate response")
+                    if len(body) > MAX_RESPONSE_BYTES:
+                        raise FetchError("Decoded response exceeded 10 MB limit", res.code)
                     result = Response(res.code, body.decode("utf-8", "replace"))
                     retry_after = res.headers.get("Retry-After")
         except FetchError:

@@ -843,8 +843,19 @@ class EngineTests(unittest.TestCase):
         # A real child process exercises signals, file replacement and the loop.
         # All dates have expired, so no provider HTTP calls are possible.
         harness = """
+import os
+import signal
 import sys
+import threading
 import movie_monitor.engine as engine
+
+def stop_on_input():
+    sys.stdin.readline()
+    signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+if os.name == "nt":
+    threading.Thread(target=stop_on_input, daemon=True).start()
+
 engine.deliver = lambda *a, **kw: {'simulation_only': True}
 engine.run(sys.argv[1], sys.argv[2], loop=True, sender=object(), targets=['-1'])
 """
@@ -859,6 +870,7 @@ engine.run(sys.argv[1], sys.argv[2], loop=True, sender=object(), targets=['-1'])
             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             process = subprocess.Popen(
                 [sys.executable, "-c", harness, str(path), str(db)],
+                stdin=subprocess.PIPE if os.name == "nt" else subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 creationflags=flags,
@@ -900,10 +912,17 @@ engine.run(sys.argv[1], sys.argv[2], loop=True, sender=object(), targets=['-1'])
                     all(p["state"] == "IDLE_DATES_EXPIRED" for p in report["providers"])
                 )
             finally:
-                process.terminate()
-                process.wait(timeout=10)
-            if os.name != "nt":
-                self.assertFalse(json.loads(report_path.read_text())["running"])
+                try:
+                    if os.name == "nt":
+                        process.communicate(input=b"stop\n", timeout=10)
+                    else:
+                        process.terminate()
+                        process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+                    raise
+            self.assertFalse(json.loads(report_path.read_text())["running"])
 
     def test_sqlite_backup_preserves_dedup_state(self):
         import sqlite3
