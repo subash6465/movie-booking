@@ -7,6 +7,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+MAX_TELEGRAM_RESPONSE_BYTES = 2 * 1024 * 1024
+
 
 def load_env(path: str = ".env"):
     if not Path(path).exists():
@@ -93,19 +95,34 @@ class Telegram:
             except urllib.error.HTTPError as exc:
                 response = exc
             with response:
-                data = json.loads(response.read())
-            if not data.get("ok"):
+                raw = response.read(MAX_TELEGRAM_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_TELEGRAM_RESPONSE_BYTES:
+                raise DeliveryError("Telegram response exceeded 2 MiB", ambiguous=True)
+            data = json.loads(raw)
+            if not isinstance(data, dict) or type(data.get("ok")) is not bool:
+                raise DeliveryError("Telegram returned an invalid response", ambiguous=True)
+            if not data["ok"]:
                 code = data.get("error_code")
+                if type(code) is not int:
+                    raise DeliveryError(
+                        "Telegram returned an invalid error response", ambiguous=True
+                    )
                 if (
                     method == "editMessageText"
                     and code == 400
                     and "message is not modified" in str(data.get("description", "")).lower()
                 ):
                     return True
+                parameters = data.get("parameters")
+                retry_after = (
+                    parameters.get("retry_after") if isinstance(parameters, dict) else None
+                )
+                if type(retry_after) is not int or not 0 < retry_after <= 86_400:
+                    retry_after = None
                 raise DeliveryError(
                     f"Telegram rejected delivery (code {code})",
                     code in (400, 401, 403),
-                    data.get("parameters", {}).get("retry_after"),
+                    retry_after,
                     code=code,
                 )
             return data["result"]

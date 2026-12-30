@@ -16,6 +16,7 @@ from movie_monitor.bms import Catalogue, CinemaCollector
 from movie_monitor.config import generation, validate_app
 from movie_monitor.health import HealthJournal, conditions
 from movie_monitor.http import FetchError, HttpClient, Response
+from movie_monitor.notify import DeliveryError, Telegram
 from movie_monitor.schedule import Schedule
 from movie_monitor.state import State
 from movie_monitor.verification import opening_verification
@@ -70,6 +71,44 @@ def payload():
 
 
 class ResponseAndBackupTests(unittest.TestCase):
+    def test_telegram_oversized_or_invalid_reply_has_unknown_outcome(self):
+        telegram = Telegram("123:fixture")
+        with (
+            patch("movie_monitor.notify.MAX_TELEGRAM_RESPONSE_BYTES", 24),
+            patch("movie_monitor.notify.urllib.request.urlopen") as open_response,
+        ):
+            open_response.return_value = io.BytesIO(b" " * 25)
+            with self.assertRaisesRegex(DeliveryError, "exceeded 2 MiB") as oversized:
+                telegram.send("1", "fixture")
+            self.assertTrue(oversized.exception.ambiguous)
+            open_response.return_value = io.BytesIO(b'{"ok": "yes"}')
+            with self.assertRaisesRegex(DeliveryError, "invalid response") as invalid:
+                telegram.send("1", "fixture")
+            self.assertTrue(invalid.exception.ambiguous)
+
+    def test_telegram_rejection_accepts_only_usable_retry_metadata(self):
+        telegram = Telegram("123:fixture")
+        for retry, expected in (
+            (120, 120),
+            ("120", None),
+            (-1, None),
+            (True, None),
+            (10**20, None),
+        ):
+            payload = {"ok": False, "error_code": 429, "parameters": {"retry_after": retry}}
+            with (
+                self.subTest(retry=retry),
+                patch(
+                    "movie_monitor.notify.urllib.request.urlopen",
+                    return_value=io.BytesIO(json.dumps(payload).encode()),
+                ),
+                self.assertRaises(DeliveryError) as failure,
+            ):
+                telegram.send("1", "fixture")
+            self.assertEqual(failure.exception.code, 429)
+            self.assertFalse(failure.exception.ambiguous)
+            self.assertEqual(failure.exception.retry_after, expected)
+
     def test_provider_response_limit_applies_to_decoded_bytes(self):
         class ProviderResponse(io.BytesIO):
             code = 200

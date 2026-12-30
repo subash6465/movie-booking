@@ -9,6 +9,17 @@ Start with up to five invited guests and two active alerts per person. For the
 bot and deployment, see [Movie Hawk setup](docs/telegram-beta.md) and
 [Oracle operations](docs/operations.md).
 
+[Run modes](#run-modes) · [Alert rules](#alert-rules) · [Configuration](docs/configuration.md) · [Architecture](docs/architecture.md) · [Development checks](#development) · [Review evidence](docs/security-review.md)
+
+## Run modes
+
+| Mode | Entry point | Data and external services |
+| --- | --- | --- |
+| Invite-only Telegram bot | `python -m movie_monitor --beta --loop --notify` | Uses `config.beta.json`, the beta bot and private admin ID, and `data/beta/state.sqlite3` by default. Shared discovery feeds per-guest alert rules. |
+| JSON-configured monitor | `python -m movie_monitor` | Uses `config.json` and polls the booking providers once by default. Without `--notify`, it writes to `data/dry-run` and sends no alerts. Add `--loop` for continuous polling or `--notify` for configured recipients and separate notifying state. |
+| Offline validation and tests | `python -m movie_monitor --config watches.example.json --validate` or the [development commands](#development) | Validation checks the configuration shape only. Tests use fixtures, mocks, temporary SQLite files, and loopback HTTP. |
+| Read existing status | `python -m movie_monitor --beta --status` for beta | Reads `latest.json` alongside the selected state database. It needs no bot token and performs no provider checks. |
+
 ## Run the JSON-configured monitor locally
 
 Requires Python 3.12+; Python 3.12 is the recommended runtime. No browser or
@@ -39,7 +50,9 @@ The example watches Avengers: Doomsday, English, Chennai, 17-20 December 2026,
 with any theatre, format or show-start time. Movie identifiers are explicit
 validation guards and need verification when adding another movie.
 
-The commands above send no messages. To configure Telegram privately:
+The commands above send no messages. The final command does make a live provider
+scan when dates are active. Use `--validate` alone for an offline smoke check.
+The sample dates are illustrative and eventually expire. To configure Telegram privately:
 
 ```bash
 # On Windows use .\.venv\Scripts\python.exe instead.
@@ -103,6 +116,7 @@ See [configuration](docs/configuration.md) for all fields and theatre aliases.
 | `data/watch/state.sqlite3` | Production baselines, offers and delivery history |
 | `data/dry-run/state.sqlite3` | Separate default state for runs without `--notify` |
 | `data/watch/latest.json` | Current provider and delivery status |
+| `config.beta.json`, `data/beta/` | Beta catalogue configuration, subscriber state, and status report |
 | `data/ops/` | Local watchdog logs and genuine-opening verification |
 
 Keep the production database: deleting it loses deduplication history. A process
@@ -121,6 +135,7 @@ needing credentials or changing database state. Movie Hawk uses
 .venv/bin/python -m ruff check .
 .venv/bin/python -m ruff format --check .
 .venv/bin/python -m unittest discover -s tests -q
+.venv/bin/python -m movie_monitor --config watches.example.json --validate
 ```
 
 Tests use temporary databases and a loopback HTTP server. They do not send real
