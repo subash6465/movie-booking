@@ -9,6 +9,7 @@ import unittest
 import zlib
 from contextlib import closing
 from datetime import timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -260,6 +261,58 @@ class ScheduleTests(unittest.TestCase):
         client.get("https://in.bookmyshow.com/test", headers={"X-Test": "1"}, browser_http=True)
         self.assertEqual(session.kwargs["headers"]["Cache-Control"], "no-cache")
         self.assertEqual(session.kwargs["headers"]["X-Test"], "1")
+
+    def test_curl_stops_oversized_transfers_and_can_reuse_the_session(self):
+        limit = 4096
+        finish = threading.Event()
+
+        class Provider(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                if self.path == "/chunked":
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    chunk = b"x" * (limit + 1)
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                    self.wfile.flush()
+                    # Deliberately withhold the terminal chunk. The cap must
+                    # abort the request before it can reach the end or time out.
+                    finish.wait(timeout=5)
+                    self.close_connection = True
+                    return
+                size = limit + 1 if self.path == "/too-big" else limit
+                payload = gzip.compress(b"x" * size)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            try:
+                with patch("movie_monitor.http.MAX_RESPONSE_BYTES", limit):
+                    with closing(HttpClient(timeout=2, min_gap=0)) as client:
+                        for path in ("/chunked", "/too-big"):
+                            with self.subTest(path=path):
+                                with self.assertRaisesRegex(
+                                    FetchError, "Response exceeded"
+                                ) as error:
+                                    client.get(base + path, browser_http=True)
+                                self.assertEqual(error.exception.status, 200)
+                        self.assertEqual(
+                            client.get(base + "/at-limit", browser_http=True).text, "x" * limit
+                        )
+            finally:
+                finish.set()
+                server.shutdown()
+                worker.join(timeout=5)
 
     def test_revalidation_does_not_disable_stale_response_rejection(self):
         from movie_monitor.http import HttpClient

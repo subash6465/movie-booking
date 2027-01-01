@@ -163,17 +163,35 @@ class HttpClient:
         retry_after = None
         try:
             if browser_http:
-                from curl_cffi import requests
+                from curl_cffi import CurlECode, CurlOpt, requests
+                from curl_cffi.requests.exceptions import RequestException
 
                 if self.bms_session is None:
-                    self.bms_session = requests.Session(impersonate="safari")
+                    self.bms_session = requests.Session(
+                        impersonate="safari",
+                        curl_options={CurlOpt.MAXFILESIZE_LARGE: MAX_RESPONSE_BYTES},
+                    )
                 request = self.bms_session.get if method == "GET" else self.bms_session.post
-                res = request(
-                    url,
-                    timeout=self.timeout,
-                    headers={"Cache-Control": "no-cache", "Pragma": "no-cache", **(headers or {})},
-                    **({"data": body} if body is not None else {}),
-                )
+                try:
+                    res = request(
+                        url,
+                        timeout=self.timeout,
+                        headers={
+                            "Cache-Control": "no-cache",
+                            "Pragma": "no-cache",
+                            **(headers or {}),
+                        },
+                        **({"data": body} if body is not None else {}),
+                    )
+                except RequestException as exc:
+                    if exc.code != CurlECode.FILESIZE_EXCEEDED:
+                        raise
+                    res = exc.response
+                    raise FetchError(
+                        "Response exceeded 10 MB limit",
+                        (res.status_code or None) if res is not None else None,
+                        retry_seconds(res.headers.get("Retry-After")) if res is not None else None,
+                    ) from None
                 if len(res.content) > MAX_RESPONSE_BYTES:
                     raise FetchError("Response exceeded 10 MB limit", res.status_code)
                 age = res.headers.get("Age", "0")
