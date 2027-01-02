@@ -1,18 +1,27 @@
+import gzip
+import io
 import json
+import os
+import sqlite3
 import tempfile
 import threading
 import unittest
+import zlib
+from contextlib import closing
 from datetime import timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
 from movie_monitor.bms import Catalogue, CinemaCollector
 from movie_monitor.config import generation, validate_app
 from movie_monitor.health import HealthJournal, conditions
-from movie_monitor.http import FetchError, Response
+from movie_monitor.http import FetchError, HttpClient, Response
+from movie_monitor.notify import DeliveryError, Telegram
 from movie_monitor.schedule import Schedule
 from movie_monitor.state import State
 from movie_monitor.verification import opening_verification
+from scripts.backup_state import backup_state
 from tests.test_watches import AT, DAY, Sender, obs, raw_app, show, watch
 
 
@@ -60,6 +69,95 @@ def payload():
         ],
         "ShowDatesArray": [{"DateCode": "20300102", "isDisabled": False}],
     }
+
+
+class ResponseAndBackupTests(unittest.TestCase):
+    def test_telegram_oversized_or_invalid_reply_has_unknown_outcome(self):
+        telegram = Telegram("123:fixture")
+        with (
+            patch("movie_monitor.notify.MAX_TELEGRAM_RESPONSE_BYTES", 24),
+            patch("movie_monitor.notify.urllib.request.urlopen") as open_response,
+        ):
+            open_response.return_value = io.BytesIO(b" " * 25)
+            with self.assertRaisesRegex(DeliveryError, "exceeded 2 MiB") as oversized:
+                telegram.send("1", "fixture")
+            self.assertTrue(oversized.exception.ambiguous)
+            open_response.return_value = io.BytesIO(b'{"ok": "yes"}')
+            with self.assertRaisesRegex(DeliveryError, "invalid response") as invalid:
+                telegram.send("1", "fixture")
+            self.assertTrue(invalid.exception.ambiguous)
+
+    def test_telegram_rejection_accepts_only_usable_retry_metadata(self):
+        telegram = Telegram("123:fixture")
+        for retry, expected in (
+            (120, 120),
+            ("120", None),
+            (-1, None),
+            (True, None),
+            (10**20, None),
+        ):
+            payload = {"ok": False, "error_code": 429, "parameters": {"retry_after": retry}}
+            with (
+                self.subTest(retry=retry),
+                patch(
+                    "movie_monitor.notify.urllib.request.urlopen",
+                    return_value=io.BytesIO(json.dumps(payload).encode()),
+                ),
+                self.assertRaises(DeliveryError) as failure,
+            ):
+                telegram.send("1", "fixture")
+            self.assertEqual(failure.exception.code, 429)
+            self.assertFalse(failure.exception.ambiguous)
+            self.assertEqual(failure.exception.retry_after, expected)
+
+    def test_provider_response_limit_applies_to_decoded_bytes(self):
+        class ProviderResponse(io.BytesIO):
+            code = 200
+
+            def __init__(self, payload, encoding):
+                super().__init__(payload)
+                self.headers = {"Content-Encoding": encoding}
+
+        client = HttpClient(min_gap=0)
+        for encoding, compress in (("gzip", gzip.compress), ("deflate", zlib.compress)):
+            with (
+                self.subTest(encoding=encoding),
+                patch("movie_monitor.http.MAX_RESPONSE_BYTES", 128),
+                patch("movie_monitor.http.urllib.request.urlopen") as open_response,
+            ):
+                open_response.return_value = ProviderResponse(compress(b"a" * 128), encoding)
+                self.assertEqual(client.get("https://provider.invalid").text, "a" * 128)
+                open_response.return_value = ProviderResponse(compress(b"a" * 129), encoding)
+                with self.assertRaisesRegex(FetchError, "Decoded response exceeded"):
+                    client.get("https://provider.invalid")
+
+    def test_private_backup_contains_committed_wal_data(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            closing(sqlite3.connect(Path(directory) / "source.sqlite3")) as source,
+        ):
+            source.execute("PRAGMA journal_mode=WAL")
+            source.execute("CREATE TABLE example (value TEXT)")
+            source.execute("INSERT INTO example VALUES ('committed')")
+            source.commit()
+            output = Path(directory) / "backup"
+            target = backup_state(Path(directory) / "source.sqlite3", output)
+            self.assertEqual(list(output.iterdir()), [target])
+            with closing(sqlite3.connect(target)) as restored:
+                self.assertEqual(
+                    restored.execute("SELECT value FROM example").fetchall(), [("committed",)]
+                )
+            if os.name == "posix":
+                self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+
+    def test_failed_backup_leaves_no_candidate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source.sqlite3"
+            source.write_bytes(b"invalid SQLite data")
+            output = Path(directory) / "backup"
+            with self.assertRaises(sqlite3.DatabaseError):
+                backup_state(source, output)
+            self.assertEqual(list(output.iterdir()), [])
 
 
 class ScheduleTests(unittest.TestCase):
@@ -163,6 +261,58 @@ class ScheduleTests(unittest.TestCase):
         client.get("https://in.bookmyshow.com/test", headers={"X-Test": "1"}, browser_http=True)
         self.assertEqual(session.kwargs["headers"]["Cache-Control"], "no-cache")
         self.assertEqual(session.kwargs["headers"]["X-Test"], "1")
+
+    def test_curl_stops_oversized_transfers_and_can_reuse_the_session(self):
+        limit = 4096
+        finish = threading.Event()
+
+        class Provider(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                if self.path == "/chunked":
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    chunk = b"x" * (limit + 1)
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                    self.wfile.flush()
+                    # Deliberately withhold the terminal chunk. The cap must
+                    # abort the request before it can reach the end or time out.
+                    finish.wait(timeout=5)
+                    self.close_connection = True
+                    return
+                size = limit + 1 if self.path == "/too-big" else limit
+                payload = gzip.compress(b"x" * size)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            try:
+                with patch("movie_monitor.http.MAX_RESPONSE_BYTES", limit):
+                    with closing(HttpClient(timeout=2, min_gap=0)) as client:
+                        for path in ("/chunked", "/too-big"):
+                            with self.subTest(path=path):
+                                with self.assertRaisesRegex(
+                                    FetchError, "Response exceeded"
+                                ) as error:
+                                    client.get(base + path, browser_http=True)
+                                self.assertEqual(error.exception.status, 200)
+                        self.assertEqual(
+                            client.get(base + "/at-limit", browser_http=True).text, "x" * limit
+                        )
+            finally:
+                finish.set()
+                server.shutdown()
+                worker.join(timeout=5)
 
     def test_revalidation_does_not_disable_stale_response_rejection(self):
         from movie_monitor.http import HttpClient

@@ -22,7 +22,9 @@ prove that the provider's internal database is up to date.
 HTTP 401/403/429, stale responses, malformed payloads and identity conflicts are
 failures, never evidence that there are no shows. Requests have timeouts, pacing,
 size bounds and independent exponential retry clocks (normally capped at 15
-minutes). This does not guarantee a provider will allow a cloud IP indefinitely.
+minutes). The curl-backed requests apply a 10 MB download limit while the
+response is transferring, including during automatic decompression. Provider
+access can still vary by cloud IP.
 There are no proxies, CAPTCHA workarounds or credentialed customer sessions.
 
 Within each service, HTTP 429 pauses requests to the affected host and honors

@@ -9,6 +9,8 @@ transaction. The watchdog is a separate, log-only process.
 ```mermaid
 flowchart TD
     A[CLI / service] --> B[Validate and reload preferences]
+    T[Private Telegram commands] --> P[Long poll and account-scoped alert changes]
+    P --> B
     B --> C[Bounded provider workers]
     C --> D[District adapter]
     C --> E[BookMyShow cinema collector]
@@ -31,6 +33,7 @@ flowchart TD
 | --- | --- |
 | `cli.py`, `__main__.py` | Arguments, config/credential boundary, process lock |
 | `config.py`, `core.py` | Config validation, domain records and preference matching |
+| `beta.py`, `beta_polling.py`, `discovery.py` | Guest authorization, invitations and private alerts, off-thread Telegram long polling, and cached movie/city lookup |
 | `providers/common.py` | Public-page decoding, movie/inventory validation |
 | `providers/district.py` | Pure District payload-to-Show parser |
 | `providers/collector.py` | District HTTP discovery and language variants |
@@ -38,7 +41,7 @@ flowchart TD
 | `http.py`, `schedule.py` | Timeouts, response bounds, pacing and retry clocks |
 | `engine.py` | Worker scheduling, live reload, ingestion and shutdown |
 | `identity.py` | Canonical cinema/performance identity and trusted URL checks |
-| `state.py` | SQLite transactions, baselines, offers, outbox and retention |
+| `state.py`, `migrations.py` | SQLite transactions, compatible state upgrades, baselines, offers, outbox and retention |
 | `enrichment.py` | Optional provider details, strict validation and snapshot rendering |
 | `readiness.py` | Passive map reads, isolated retry workers, short-lived proof and immediate wakeup |
 | `delivery.py`, `notify.py` | Booking message policy and Telegram HTTP transport |
@@ -56,7 +59,7 @@ flowchart TD
    ambiguous network/crash outcomes become UNKNOWN and are not auto-replayed.
 5. Provider/format/language metadata is validated before preference matching.
    Unknown stock is never promoted to bookable stock.
-6. Only booking alerts use the bot. Health collection cannot load credentials or send.
+6. Booking deliveries and Telegram command replies follow separate paths. Health collection cannot load credentials or send.
 7. Test databases/evidence cannot qualify as a genuine production opening.
 8. Optional detail failures never establish stock or prevent a valid opening alert.
    Enrichment does not affect show/performance keys or preference generations.

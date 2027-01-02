@@ -1,5 +1,7 @@
 # Operations
 
+See the [security and reliability review](security-review.md) for the data flow, evidence, and remaining release checks.
+
 ## Oracle / Linux
 
 Movie Hawk runs on Ubuntu with Python 3.12 as the unprivileged `ubuntu` user in
@@ -102,7 +104,10 @@ A safe database copy uses SQLite's online backup API, including committed WAL da
 .venv/bin/python scripts/backup_state.py --db data/beta/state.sqlite3
 ```
 
-It verifies integrity and writes a local file under `data/backups/`. No timer,
+It verifies integrity before publishing a local file under `data/backups/`.
+New backup files are owner-only on POSIX. On Windows, use a backup directory
+with a private ACL. Backups include subscriber and delivery state. Keep the
+database and backups under the service owner's control. No timer,
 remote storage or automatic backup has been configured.
 
 `scripts/verify_live_alerts.py --send-tests` explicitly sends **one labelled
